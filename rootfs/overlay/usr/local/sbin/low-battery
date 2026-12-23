@@ -1,0 +1,64 @@
+#!/usr/bin/python3
+"""On battery and nearly empty: stop the containers and shut down cleanly.
+
+Goes by voltage, since the percentage is not calibrated for this phone, and
+needs three low readings in a row, because a worn battery dips under load.
+With the cable in it does not power off (the bootloader would take over
+charging): it stops the containers, saves everything and warns.
+"""
+import subprocess, time
+
+B, CH = '/sys/class/power_supply/max170xx_battery', '/sys/class/power_supply/max77759-charger'
+WARN_MV, OFF_MV, NEED = 3600, 3500, 3
+
+
+class Guard:
+    def __init__(self):
+        self.low = 0
+        self.stopped = False
+
+    def step(self, mv, plugged):
+        """Returns 'ok', 'warn', 'save' (cable in) or 'off'."""
+        if not mv:
+            return 'ok'      # no reading: never shut down on a guess
+        self.low = self.low + 1 if mv <= OFF_MV else 0
+        if self.low >= NEED:
+            return 'save' if plugged else 'off'
+        return 'warn' if mv <= WARN_MV else 'ok'
+
+
+def read(p):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def note(text):
+    if text:
+        with open('/run/low-battery', 'w') as f:
+            f.write(text + '\n')
+    else:
+        subprocess.run(['rm', '-f', '/run/low-battery'], check=False)
+
+
+def main():
+    g = Guard()
+    while True:
+        v = read(B + '/voltage_now')
+        mv = int(v) // 1000 if v.isdigit() else 0
+        act = g.step(mv, read(CH + '/online') == '1')
+        note({'ok': '', 'warn': f'{mv} mV', 'save': 'containers stopped', 'off': 'shutting down'}[act])
+        if act in ('save', 'off') and not g.stopped:
+            print(f'battery {mv} mV: {act}', flush=True)
+            subprocess.run(['systemctl', 'stop', 'docker.service', 'docker.socket'], check=False)
+            subprocess.run(['sync'], check=False)
+            g.stopped = True
+        if act == 'off':
+            subprocess.run(['systemctl', 'poweroff'], check=False)
+        time.sleep(20)
+
+
+if __name__ == '__main__':
+    main()

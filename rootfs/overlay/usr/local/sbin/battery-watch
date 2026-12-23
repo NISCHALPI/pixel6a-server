@@ -1,0 +1,9 @@
+#!/bin/sh
+# Every 30 s: on anything unsafe, forbid charging, stop the containers and warn.
+while sleep 30; do
+  if ! m=$(battery-status check); then
+    echo 0 > /sys/module/max77759_charger/parameters/allow_charge 2>/dev/null
+    systemctl is-active -q docker && systemctl stop docker.service docker.socket
+    echo "$m"; wall "$m" 2>/dev/null
+  fi
+done

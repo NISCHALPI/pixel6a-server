@@ -1,0 +1,8 @@
+[Unit]
+Description=Clean shutdown on low battery
+[Service]
+ExecStart=/usr/local/sbin/low-battery
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

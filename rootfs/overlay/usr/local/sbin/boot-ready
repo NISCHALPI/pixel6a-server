@@ -1,0 +1,2 @@
+#!/bin/sh
+systemctl is-active -q ssh && rm -f /var/lib/omamobile/root-boot-pending && sync

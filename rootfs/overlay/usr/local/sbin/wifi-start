@@ -1,0 +1,14 @@
+#!/bin/sh
+# Brings up the Wi-Fi chip in the tested order. If a start never finishes (the phone
+# hung or restarted), the next boot leaves Wi-Fi off: "wifi-start retry" clears that.
+m=/var/lib/omamobile/wifi-pending
+[ "$1" = retry ] && rm -f $m
+[ "$(tr -d '\0' < '/proc/device-tree/soc@0/pcie@14520000/status' 2>/dev/null)" = okay ] || { echo "this boot image has Wi-Fi off"; exit 0; }
+[ -e $m ] && { echo "last Wi-Fi start did not finish; leaving it off (run: wifi-start retry)"; exit 0; }
+ls -d /sys/class/net/*/phy80211 >/dev/null 2>&1 && { echo "already up"; exit 0; }
+: > $m; sync
+modprobe phy-gs201-pcie && modprobe pcie-gs201 || exit 1
+i=0; until [ "$(cat /sys/bus/pci/devices/0000:01:00.0/device 2>/dev/null)" = 0x4441 ]; do i=$((i+1)); [ $i -gt 10 ] && { echo "Wi-Fi chip not found"; exit 1; }; sleep 1; done
+modprobe brcmfmac || exit 1
+i=0; until ls -d /sys/class/net/*/phy80211 >/dev/null 2>&1; do i=$((i+1)); [ $i -gt 20 ] && { echo "no Wi-Fi interface"; exit 1; }; sleep 1; done
+rm -f $m; sync; echo "Wi-Fi ready"

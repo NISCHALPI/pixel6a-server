@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch battery safety
+
+[Service]
+ExecStart=/usr/local/sbin/battery-watch
+Restart=always
+[Install]
+WantedBy=multi-user.target

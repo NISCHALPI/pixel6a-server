@@ -1,0 +1,9 @@
+[Unit]
+Description=Mark this boot as good
+After=ssh.service
+Wants=ssh.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/boot-ready
+[Install]
+WantedBy=multi-user.target

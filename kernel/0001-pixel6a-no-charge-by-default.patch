@@ -1,0 +1,168 @@
+diff --git a/drivers/power/supply/max77759_charger.c b/drivers/power/supply/max77759_charger.c
+index a264e828f..bc04b8c6d 100644
+--- a/drivers/power/supply/max77759_charger.c
++++ b/drivers/power/supply/max77759_charger.c
+@@ -34,20 +34,29 @@
+ /* USB 3.x default power, the most a port must supply without a Type-C advertisement */
+ #define CHG_DEFAULT_ILIM_MAX_UA			900000
+ 
+-static unsigned int default_ilim_ua;
++static unsigned int default_ilim_ua = 500000;
+ module_param(default_ilim_ua, uint, 0444);
+ MODULE_PARM_DESC(default_ilim_ua,
+-		 "Input current limit in uA for a source that advertises no current: used from probe until a tcpm-source reports, and for Type-C default power. 0 (default) keeps charging off in both cases. At most 900000.");
++		 "Input current limit in uA for a source that advertises no current: used from probe until a tcpm-source reports, and for Type-C default power. Default 500000. 0 keeps the input off in both cases. At most 900000.");
++
++/*
++ * Local safety policy for a worn battery. The buck may run the phone from
++ * USB, but the battery is not charged unless root sets allow_charge, and
++ * then never above these limits, whatever the device tree says.
++ */
++#define SAFE_FV_MAX_MV				4000
++#define SAFE_CC_MAX_UA				466680	/* a step of the chip */
++
++static bool allow_charge;
++module_param(allow_charge, bool, 0644);
++MODULE_PARM_DESC(allow_charge,
++		 "Allow charging the battery, within the temperature guard and the 4.0 V / 467 mA caps. Checked every 30 s. Default off: run from USB, battery not charged.");
+ 
+ /*
+  * Battery temperature guard: the step-charging policy of the stock phone
+  * (Google's google,battery node on gs201 phones: chg-temp-limits,
+- * chg-cv-limits, chg-cc-limits). Off by default.
++ * chg-cv-limits, chg-cc-limits). Always on.
+  */
+-static bool temp_guard;
+-module_param(temp_guard, bool, 0644);
+-MODULE_PARM_DESC(temp_guard,
+-		 "Limit charging by battery temperature as the stock phone does: no charge below 0 or from 55 C, lower float voltage and current outside 10-46 C. Reads the battery power supply named by guard_psy every 30 s. Default off.");
+ 
+ static char guard_psy[32] = "max170xx_battery";
+ module_param_string(guard_psy, guard_psy, sizeof(guard_psy), 0444);
+@@ -634,6 +643,8 @@ static int max77759_charger_init(struct max77759_charger *chg)
+ 		if (info->charge_full_design_uah > 0)
+ 			chg->design_uah = info->charge_full_design_uah;
+ 	}
++	fv = min_t(u32, fv, SAFE_FV_MAX_MV);
++	fast_chg_curr = min_t(u32, fast_chg_curr, SAFE_CC_MAX_UA);
+ 	chg->fv_max_mv = fv;
+ 	chg->cc_max_ua = fast_chg_curr;
+ 
+@@ -660,16 +671,6 @@ static int max77759_charger_init(struct max77759_charger *chg)
+ 	if (ret)
+ 		goto relock;
+ 
+-	/*
+-	 * Disable the fast-charge safety timer. At a low input limit a full
+-	 * charge outlasts it, and the charger then stops in a timer fault
+-	 * with the cable still in, until it is replugged or reset.
+-	 */
+-	ret = regmap_update_bits(chg->regmap, MAX77759_CHGR_REG_CHG_CNFG_01,
+-				 MAX77759_CHGR_REG_CHG_CNFG_01_FCHGTIME, 0);
+-	if (ret)
+-		goto relock;
+-
+ 	return unlock_prot_regs(chg, false);
+ 
+ relock:
+@@ -798,19 +799,10 @@ static int max77759_charger_start_default(struct max77759_charger *chg)
+ 	return charger_set_mode(chg, MAX77759_CHGR_MODE_CHG_BUCK_ON);
+ }
+ 
+-/* On unbind, leave charging on instead of in whatever state we had. */
+-static void max77759_charger_leave_charging(void *data)
++/* On unbind, stop the charger: nothing would be guarding it any more. */
++static void max77759_charger_stop(void *data)
+ {
+-	struct max77759_charger *chg = data;
+-
+-	scoped_guard(mutex, &chg->lock) {
+-		if (chg->mode == MAX77759_CHGR_MODE_OTG_BOOST_ON ||
+-		    chg->mode == MAX77759_CHGR_MODE_CHG_BUCK_ON)
+-			return;
+-	}
+-
+-	charger_set_mode(chg, MAX77759_CHGR_MODE_OFF);
+-	charger_set_mode(chg, MAX77759_CHGR_MODE_CHG_BUCK_ON);
++	charger_set_mode(data, MAX77759_CHGR_MODE_OFF);
+ }
+ 
+ static int guard_classify(int decic)
+@@ -893,33 +885,15 @@ static void guard_set_inhibit(struct max77759_charger *chg, bool inhibit)
+ 		charger_write_mode(chg, chg->mode);
+ }
+ 
+-/* Back to the limits from the battery description, charging allowed */
+-static void guard_release(struct max77759_charger *chg)
+-{
+-	set_float_voltage_limit(chg, chg->fv_max_mv);
+-	set_fast_charge_current_limit(chg, chg->cc_max_ua);
+-	guard_set_inhibit(chg, false);
+-	chg->guard_active = false;
+-	chg->guard_band = -2;
+-	dev_info(chg->dev, "temperature guard off\n");
+-}
+-
+ static void guard_work_item(struct work_struct *work)
+ {
+ 	struct max77759_charger *chg =
+ 		container_of(work, struct max77759_charger, guard_work.work);
+-	int decic = 0, uv = 0, band, tier;
++	int decic = 0, uv = 0, band, tier, ret;
+ 	unsigned int next_ms = GUARD_PERIOD_MS;
+ 	bool read_ok;
+ 	u32 fv, cc;
+ 
+-	if (!temp_guard) {
+-		WRITE_ONCE(chg->guard_no_reading, false);
+-		if (chg->guard_active)
+-			guard_release(chg);
+-		goto out;
+-	}
+-
+ 	if (!chg->guard_active) {
+ 		chg->guard_active = true;
+ 		chg->guard_band = -2;
+@@ -970,9 +944,13 @@ static void guard_work_item(struct work_struct *work)
+ 			 guard_temp_decic[band] / 10, guard_temp_decic[band + 1] / 10,
+ 			 fv, cc);
+ 
+-	set_float_voltage_limit(chg, fv);
+-	set_fast_charge_current_limit(chg, cc);
+-	guard_set_inhibit(chg, false);
++	/* Charge only with both limits in the chip and root's permission */
++	ret = set_float_voltage_limit(chg, fv);
++	if (!ret)
++		ret = set_fast_charge_current_limit(chg, cc);
++	if (ret)
++		dev_err(chg->dev, "cannot set charge limits (%d): charging inhibited\n", ret);
++	guard_set_inhibit(chg, ret || !cc || !READ_ONCE(allow_charge));
+ 	chg->guard_band = band;
+ 	chg->guard_tier = tier;
+ out:
+@@ -1009,6 +987,7 @@ static int max77759_charger_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, chg);
+ 	chg->dev = dev;
++	chg->inhibit = true;	/* until the guard has a reading and permission */
+ 	chg->regmap = dev_get_regmap(dev->parent, "charger");
+ 	if (!chg->regmap)
+ 		return dev_err_probe(dev, -ENODEV, "Missing regmap\n");
+@@ -1043,13 +1022,11 @@ static int max77759_charger_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret,
+ 				     "Failed to initialize max77759 charger\n");
+ 
+-	if (default_ilim_ua) {
+-		ret = devm_add_action_or_reset(dev,
+-					       max77759_charger_leave_charging,
+-					       chg);
+-		if (ret)
+-			return ret;
++	ret = devm_add_action_or_reset(dev, max77759_charger_stop, chg);
++	if (ret)
++		return ret;
+ 
++	if (default_ilim_ua) {
+ 		ret = max77759_charger_start_default(chg);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret,

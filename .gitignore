@@ -1,0 +1,15 @@
+# Login key, addresses, your own settings: never commit these
+/private/
+/config.env
+# Downloads and build output, recreated by the scripts
+/work/
+# Safety net, wherever they turn up
+*.img
+*.ko
+*.zip
+*_ed25519*
+*.pem
+authorized_keys
+firmware/
+__pycache__/
+*.log

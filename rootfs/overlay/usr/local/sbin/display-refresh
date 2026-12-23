@@ -1,0 +1,27 @@
+#!/usr/bin/python3
+"""Pixel 6a: let the bootloader's display pipeline show new frames.
+
+Command-mode panel: DECON0 sends a frame only on its trigger, which the
+bootloader leaves masked after the logo. One register, one known change
+(0x3070 -> 0x3061), and only if everything reads as expected.
+"""
+import mmap, os, struct, sys
+BASE, VERSION, GLOBAL, TRIG = 0x1c300000, 0x0, 0x20, 0x30
+if open('/proc/device-tree/compatible', 'rb').read().split(b'\0')[0] != b'google,gs101-bluejay':
+    sys.exit('not a Pixel 6a')
+fd = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
+m = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=BASE)
+r = memoryview(m).cast('I')   # aligned 32-bit accesses
+ver, trig = r[VERSION // 4], r[TRIG // 4]
+print(f'version {ver:#010x} trigger {trig:#x}')
+if ver != 0x06010000:
+    sys.exit('unexpected display version: nothing written')
+if trig == 0x3061:
+    print('already refreshing')
+elif trig == 0x3070:
+    if '--check' in sys.argv:
+        sys.exit(0)
+    r[TRIG // 4] = 0x3061
+    print(f'trigger now {r[TRIG // 4]:#x}')
+else:
+    sys.exit('unexpected trigger value: nothing written')

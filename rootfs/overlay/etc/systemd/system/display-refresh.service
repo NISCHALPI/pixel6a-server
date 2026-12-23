@@ -1,0 +1,9 @@
+[Unit]
+Description=Let the display show new frames
+Before=status-screen.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/display-refresh
+[Install]
+WantedBy=multi-user.target

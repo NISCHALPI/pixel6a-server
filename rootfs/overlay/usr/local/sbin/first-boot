@@ -1,0 +1,3 @@
+#!/bin/sh
+ssh-keygen -A
+d=$(findmnt -no SOURCE /); [ -b "$d" ] && resize2fs "$d"; systemctl disable first-boot.service

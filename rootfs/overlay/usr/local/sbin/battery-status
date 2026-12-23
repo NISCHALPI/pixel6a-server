@@ -1,0 +1,20 @@
+#!/bin/sh
+# Shows what the charger is doing. "battery-status check" exits 1 if anything looks unsafe.
+c=/sys/class/power_supply/max77759-charger b=/sys/class/power_supply/max170xx_battery
+p=/sys/module/max77759_charger/parameters/allow_charge
+r() { cat "$1" 2>/dev/null || echo "${2:-unknown}"; }
+allow=$(r $p); st=$(r $c/status); t=$(r $b/temp); cur=$(r $b/current_now); bad=
+[ -e $c/status ] || bad="charger driver missing: charging is NOT controlled. "
+# the driver acts on "off" within 30 s: not an alarm until that has passed
+recent=$(find /run/charge-off -newermt '-45 seconds' 2>/dev/null)
+[ -z "$recent" ] && [ "$allow" = N ] && [ "$st" = Charging ] && bad="$bad charging although not allowed. "
+[ "$t" = unknown ] && bad="$bad no battery temperature. "
+[ "$t" != unknown ] && [ "$t" -ge 450 ] && bad="$bad battery is hot. "
+if [ "$1" != check ]; then
+  echo "charging allowed: $allow"; echo "charger status:   $st"
+  echo "voltage limit:    $(r $c/constant_charge_voltage_max) (expect 4000 mV)"
+  echo "current limit:    $(r $c/constant_charge_current_max) uA (expect 466680 or less)"
+  echo "battery temp:     $t (tenths of a degree C)"
+  echo "battery voltage:  $(r $b/voltage_now) uV"; echo "battery current:  $cur uA (sign shows direction)"
+fi
+[ -z "$bad" ] && echo "OK" || { echo "UNSAFE - UNPLUG THE PHONE: $bad"; exit 1; }

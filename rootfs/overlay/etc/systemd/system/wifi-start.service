@@ -1,0 +1,10 @@
+[Unit]
+Description=Start the Wi-Fi chip
+After=ssh.service battery-watch.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=60
+ExecStart=/usr/local/sbin/wifi-start
+[Install]
+WantedBy=multi-user.target

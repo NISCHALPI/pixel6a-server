@@ -1,0 +1,12 @@
+[Unit]
+Description=Status screen
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+[Service]
+ExecStartPre=/usr/bin/dmesg -n 1
+ExecStart=/usr/local/sbin/status-screen
+Restart=always
+RestartSec=5
+Nice=10
+[Install]
+WantedBy=multi-user.target

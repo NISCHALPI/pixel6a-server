@@ -1,0 +1,13 @@
+#!/bin/sh
+# battery-charge on [minutes] | off - top up the battery, slowly, for a limited time (default 90, at most 180).
+p=/sys/module/max77759_charger/parameters/allow_charge
+case "$1" in
+  on) m=${2:-90}; case "$m" in ''|*[!0-9]*) echo "minutes must be a number"; exit 2;; esac; [ "$m" -ge 1 ] && [ "$m" -le 180 ] || { echo "1 to 180 minutes"; exit 2; }
+      battery-status check || exit 1
+      systemctl stop charge-stop.timer 2>/dev/null
+      # the automatic stop comes first: no timer, no charging
+      systemd-run -q --unit=charge-stop --on-active="${m}m" /bin/sh -c "echo 0 > $p; touch /run/charge-off" || exit 1
+      echo 1 > $p; echo "Charging allowed for $m minutes, up to 4.0 V. Stay near the phone." ;;
+  off) echo 0 > $p; touch /run/charge-off; systemctl stop charge-stop.timer 2>/dev/null; echo "Charging stops within 30 seconds." ;;
+  *) echo "usage: battery-charge on [minutes] | off"; exit 2 ;;
+esac

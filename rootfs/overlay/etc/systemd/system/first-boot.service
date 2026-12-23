@@ -1,0 +1,8 @@
+[Unit]
+Description=Host keys and disk growth
+Before=ssh.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/first-boot
+[Install]
+WantedBy=multi-user.target
