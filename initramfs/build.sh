@@ -5,6 +5,7 @@ tar -xzf /w/aosp/alpine-minirootfs-*-aarch64.tar.gz -C $S
 for a in /w/aosp/apks/*.apk; do tar -xzf "$a" -C $S --exclude=.PKGINFO --exclude='.SIGN.*' --exclude='.*.sh' 2>/dev/null; done
 for f in sbin/e2fsck usr/sbin/resize2fs usr/sbin/dumpe2fs usr/sbin/dropbear; do [ -x $S/$f ] || { echo "missing $f"; exit 1; }; done
 install -m755 /repo/initramfs/init $S/init; E=$S/etc
+install -m755 /w/screen/pixel-screen $S/bin/pixel-screen       # the start-up animation
 echo google,gs101-bluejay > $E/omamobile-compatible           # board checks, including the charge gate
 echo omamobile-root > $E/omamobile-root-label                 # only ever mount a disk with this label
 echo persistent-development > $E/omamobile-root-mode           # stay in rescue after a failed start
@@ -28,9 +29,10 @@ vendor_boot() { # device tree, output: one copy per chip revision
   cat $T/0x9845001.dtb $T/0x9845000.dtb > $T/dtb.img
   $M --header_version 4 --pagesize 0x800 --vendor_cmdline "$CMD" --dtb $T/dtb.img --ramdisk_type 1 --ramdisk_name '' --vendor_ramdisk_fragment $T/initramfs.lz4 --vendor_boot "$2"
 }
-vendor_boot /w/out/gs101-bluejay-wifi.dtb $I/vendor_boot.img
+vendor_boot /w/out/gs101-bluejay-gpu.dtb $I/vendor_boot.img
+vendor_boot /w/out/gs101-bluejay-wifi.dtb $I/vendor_boot-nogpu.img
 vendor_boot /w/out/gs101-bluejay-nowifi.dtb $I/vendor_boot-nowifi.img
 dtc -q -@ -I dts -O dtb -o $T/o.dtbo /w/device-ref/device/bluejay/bluejay-m1-overlay.dts
 python3 -I /w/aosp/libufdt/utils/src/mkdtboimg.py create $I/dtbo.img --page_size=4096 --id=0x20506 --rev=0x10000 $T/o.dtbo
 cp $T/initramfs.lz4 /w/out/initramfs.cpio.lz4; chown "$OWNER" $I/*.img /w/out/initramfs.cpio.lz4
-cd $I; sha256sum boot.img vendor_boot.img vendor_boot-nowifi.img dtbo.img > BOOT_SHA256SUMS; chown "$OWNER" BOOT_SHA256SUMS; ls -l
+cd $I; sha256sum boot.img vendor_boot.img vendor_boot-nogpu.img vendor_boot-nowifi.img dtbo.img > BOOT_SHA256SUMS; chown "$OWNER" BOOT_SHA256SUMS; ls -l

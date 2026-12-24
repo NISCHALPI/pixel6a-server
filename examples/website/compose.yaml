@@ -1,0 +1,6 @@
+# A small website on port 80. From your computer: docker --context kintsu compose up -d --build
+services:
+  web:
+    build: .
+    restart: unless-stopped
+    ports: ["80:80"]

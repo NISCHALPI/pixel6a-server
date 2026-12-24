@@ -1,0 +1,13 @@
+#!/bin/sh
+# One line a minute for "pixel history": time, chip C, battery C/10, battery %, pings lost, signal, uptime, failed services.
+# Keeps between one and two weeks.
+f=${1:-/var/lib/pixel6a/history.csv} b=/sys/class/power_supply/max170xx_battery; mkdir -p "$(dirname $f)"
+while :; do
+  r=$(ip route | awk '/^default/{print $3, $5; exit}'); g=${r% *} w=${r#* }
+  t=$(for z in /sys/class/thermal/thermal_zone*; do case $(cat $z/type) in *-thermal) cat $z/temp;; esac; done 2>/dev/null | sort -n | tail -1)
+  l=$([ -z "$g" ] || ping -q -c 3 -i 0.3 -W 2 "$g" 2>/dev/null | sed -n 's/.* \([0-9]*\)% packet loss.*/\1/p')
+  echo "$(date +%s),$(( ${t:-0} / 1000 )),$(cat $b/temp 2>/dev/null),$(cat $b/capacity 2>/dev/null),${l:-100},$([ -z "$w" ] || iw dev "$w" link 2>/dev/null | sed -n 's/.*signal: \(-*[0-9]*\).*/\1/p'),$(cut -d. -f1 /proc/uptime),$(systemctl --failed --no-legend --plain | wc -l)" >> $f
+  [ "$(wc -l < $f)" -le 20160 ] || { tail -n 10080 $f > $f.new && mv $f.new $f; }
+  [ -z "$HEALTH_ONCE" ] || exit 0
+  sleep 60
+done

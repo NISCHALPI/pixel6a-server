@@ -1,0 +1,11 @@
+[Unit]
+Description=Turn on the graphics chip
+# last, so that everything else is already up if it goes wrong
+After=boot-ready.service wifi-start.service status-screen.service ssh.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gpu-start
+TimeoutStartSec=30
+[Install]
+WantedBy=multi-user.target

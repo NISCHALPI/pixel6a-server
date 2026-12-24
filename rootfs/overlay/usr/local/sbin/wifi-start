@@ -7,6 +7,8 @@ m=/var/lib/omamobile/wifi-pending
 [ -e $m ] && { echo "last Wi-Fi start did not finish; leaving it off (run: wifi-start retry)"; exit 0; }
 ls -d /sys/class/net/*/phy80211 >/dev/null 2>&1 && { echo "already up"; exit 0; }
 : > $m; sync
+# an ordinary failure or restart is not a freeze: only that leaves the marker behind
+trap 'rm -f $m; sync' EXIT; trap 'exit 1' TERM INT
 modprobe phy-gs201-pcie && modprobe pcie-gs201 || exit 1
 i=0; until [ "$(cat /sys/bus/pci/devices/0000:01:00.0/device 2>/dev/null)" = 0x4441 ]; do i=$((i+1)); [ $i -gt 10 ] && { echo "Wi-Fi chip not found"; exit 1; }; sleep 1; done
 modprobe brcmfmac || exit 1

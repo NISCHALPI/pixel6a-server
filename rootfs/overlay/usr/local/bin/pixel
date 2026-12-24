@@ -1,0 +1,787 @@
+#!/usr/bin/python3
+"""pixel: look after this phone from anywhere.
+
+Look
+  pixel                       the menu
+  pixel status [--watch|--json]   everything at a glance, live, or for a script
+  pixel test [full]           check that everything works
+  pixel history [HOURS]       heat, battery and Wi-Fi over time
+  pixel logs [TOPIC] [-f] [-n LINES]   what happened (pixel logs topics)
+  pixel services [restart NAME]
+
+Phone
+  pixel wifi                  see the networks nearby and join one
+  pixel charge [on [MINUTES]|off]   60 minutes unless you say, at most 180
+  pixel screen [on|off|networks|system]   the phone's own screen
+  pixel speed [gpu MHZ]       processor and graphics speed
+
+Settings
+  pixel time                  clock, time zone and network time
+  pixel time zone [CITY]      choose a time zone
+  pixel time format 12|24     how times are shown, here and on the screen
+  pixel time sync on|off      set the clock from the network
+  pixel time server NAME|default   where the time comes from
+  pixel time set "YYYY-MM-DD HH:MM"   by hand, with sync off
+  pixel name [NEW]            the phone's name on the network
+  pixel password              change your password
+  pixel keys [add|remove]     computers that may log in over Wi-Fi
+  pixel update [now]          software updates
+
+Power
+  pixel restart
+  pixel off
+"""
+import glob, importlib.machinery, importlib.util, json, os, re, shutil, signal, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.dont_write_bytecode = True
+_l = importlib.machinery.SourceFileLoader('status_screen', os.path.join(HERE, '../sbin/status-screen'))
+s = importlib.util.module_from_spec(importlib.util.spec_from_loader('status_screen', _l))
+_l.exec_module(s)
+os.environ['PATH'] += ':/usr/local/sbin:/usr/sbin:/sbin'
+# parts that stay off after a freeze, and what is there when they work
+PARTS = (('wifi', 'Wi-Fi', '/sys/class/net/*/phy80211'), ('gpu', 'The graphics chip', '/dev/dri/renderD128'),
+         ('cpu', 'Processor speed control', '/sys/devices/system/cpu/cpufreq/policy0'))
+CMD = {'wifi': 'wifi-start', 'gpu': 'gpu-start', 'cpu': 'cpu-speed'}
+HISTORY = '/var/lib/pixel6a/history.csv'
+CLOCK = s.CLOCK
+SERVER = '/etc/systemd/timesyncd.conf.d/50-pixel.conf'
+KEYS = '/home/pixel/.ssh/authorized_keys'
+GPU = '/sys/class/devfreq/1c500000.gpu/'
+CPUS = '/sys/devices/system/cpu/cpufreq/'
+
+# --- how it looks: the colours of the phone's own screen, and plain text when nobody is looking
+JAY, SKY, PALE, SLATE, WING, GOLD, CORAL = '61;139;255', '156;201;255', '230;237;246', '149;166;190', '62;90;136', '224;164;88', '255;111;97'
+TONE = {s.PLAIN: PALE, s.SOFT: SLATE, s.AMBER: GOLD, s.RED: CORAL, s.BLUE: JAY}
+FANCY = sys.stdout.isatty() and 'NO_COLOR' not in os.environ and os.environ.get('TERM') != 'dumb'
+
+
+def c(text, colour=PALE, bold=False):
+    code = ';'.join(['1'] * bold + [f'38;2;{colour}'] * (colour != PALE))   # ordinary text keeps the terminal's own colour, light or dark
+    return f'\033[{code}m{text}\033[0m' if FANCY and code else str(text)
+
+
+def title(text, note=''):
+    print('\n' + c(text, JAY, True) + (c('  ' + note, SLATE) if note else ''))
+
+
+def row(name, value, note='', tone=PALE):
+    print(f"  {c(f'{name:<13}', SLATE)} {c(value, tone)}" + (c(f'  {note}', SLATE) if note else ''))
+
+
+def bar(part, tone=JAY, width=24):
+    n = round(max(0, min(1, part)) * width)
+    return c('━' * n, tone) + c('━' * (width - n), WING) if FANCY else '#' * n + '.' * (width - n)
+
+
+def good(text):
+    print('  ' + c('✓', JAY, True) + ' ' + c(text))
+
+
+def bad(text, note=''):
+    print('  ' + c('✗', CORAL, True) + ' ' + c(text, CORAL) + (c('  ' + note, SLATE) if note else ''))
+
+
+def hint(text):
+    print(('\n' if text[0] == '\n' else '') + c('  ' + text.strip(), SLATE))
+
+
+def stop(text, code=1):
+    sys.stdout.flush()
+    print('  ' + (f'\033[38;2;{CORAL}m{text}\033[0m' if FANCY else text), file=sys.stderr)
+    sys.exit(code)
+
+
+def root():
+    if os.geteuid():
+        sys.stdout.flush()
+        os.execvp('sudo', ['sudo', os.path.realpath(__file__)] + sys.argv[1:])
+
+
+def yes(question):
+    try:
+        return input(f'  {question} [y/N] ').strip().lower() in ('y', 'yes')
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
+def pick(items, header, search=False):
+    """One of the items, or None. gum draws the list; without it, numbers do the same job."""
+    if not sys.stdin.isatty():
+        return None
+    if shutil.which('gum') and sys.stdout.isatty():
+        jay, slate = '#3d8bff', '#a9b8cc'
+        kind = ['filter', '--placeholder', 'Type to search', '--height', '14', '--indicator.foreground', jay, '--match.foreground', '#e0a458', '--prompt.foreground', jay] if search else \
+               ['choose', '--height', str(min(len(items) + 1, 24)), '--cursor', '› ', '--cursor.foreground', jay, '--selected.foreground', jay]
+        p = subprocess.run(['gum', *kind, '--header', header, '--header.foreground', slate], input='\n'.join(items), stdout=subprocess.PIPE, text=True)
+        got = p.stdout.rstrip('\n')
+        return got if p.returncode == 0 and got in items else None
+    print('\n  ' + header)
+    for i, t in enumerate(items, 1):
+        print(f'  {i:>3}  {t}')
+    try:
+        n = input('\n  Number, or Enter to leave it: ').strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    return items[int(n) - 1] if n.isdigit() and 1 <= int(n) <= len(items) else None
+
+
+def ask(question, placeholder=''):
+    try:
+        return input(f'  {question}{f" ({placeholder})" if placeholder else ""}: ').strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ''
+
+
+def clock(t=None, date=False):
+    t = time.localtime(t)
+    hm = s.clock_text(t)
+    return f"{time.strftime('%a', t)} {t.tm_mday} {time.strftime('%b', t)}, {hm}" if date else hm
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.new', 'w') as f:
+        f.write(text)
+    os.chmod(path + '.new', 0o644)
+    os.replace(path + '.new', path)
+
+
+def active(unit):
+    return s.run('systemctl', 'is-active', unit) == 'active'
+
+
+# --- look
+def held_off():
+    return [f'{name} is off, because the phone froze or crashed soon after turning it on. To try again: sudo {CMD[part]} retry'
+            for part, name, works in PARTS if os.path.exists(f'/var/lib/omamobile/{part}-pending') and not glob.glob(works)]
+
+
+def facts():
+    v, rows = {}, []
+    for l in s.snapshot(s.unsafe(), [], s.failed()):
+        k, _, t = l.partition('=')
+        rows.append(t.split('\t')) if k == 'row' and t else v.update({k: t})
+    return v, {r[1]: (r[2], int(r[0])) for r in rows if len(r) == 3}
+
+
+def status(a=()):
+    if '--json' in a:
+        v, r = facts()
+        print(json.dumps({**{k: v[k] for k in ('title', 'detail', 'battery_text', 'wifi', 'usb')}, 'alarm': v['alarm'] == '1',
+                          'memory': round(float(v['memory']), 3), 'storage': round(float(v['disk']), 3), 'charging': v['charging'] == '1',
+                          **{k: t for k, (t, _) in r.items()}, 'held_off': held_off()}, ensure_ascii=False, indent=1))
+        return
+    if '--watch' in a and sys.stdout.isatty():
+        print('\033[?1049h\033[?25l', end='')
+        try:
+            while True:
+                print('\033[H\033[J', end='')
+                glance()
+                hint('\n  Every 2 seconds. Ctrl+C to leave.')
+                sys.stdout.flush()
+                time.sleep(2)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            print('\033[?25h\033[?1049l', end='')
+        return
+    glance()
+
+
+def glance():
+    v, r = facts()
+    tone = TONE[int(v['tone'])]
+    title(os.uname().nodename, f'{clock(date=True)}, up {r["Running for"][0]}')
+    print('  ' + c(v['title'] + '.', CORAL if v['alarm'] == '1' else tone, True) + ' ' + c(v['detail'].rstrip('.') + '.', SLATE) + '\n')
+    low = float(v['battery']) < .2 or v['alarm'] == '1'
+    row('Battery', f"{bar(float(v['battery']), CORAL if low else JAY)} {c(v['battery_text'])}", r['Battery'][0])
+    row('Memory', f"{bar(float(v['memory']), SKY)} {c(f'{float(v['memory']) * 100:.0f}%')}", r['Memory'][0])
+    row('Storage', f"{bar(float(v['disk']), SKY)} {c(f'{float(v['disk']) * 100:.0f}%')}", r['Storage'][0])
+    print()
+    row('Wi-Fi', v['wifi'] if v['wifi_ok'] == '1' else 'not connected', v['wifi_note'] if v['wifi_ok'] == '1' else 'Run: pixel wifi', PALE if v['wifi_ok'] == '1' else GOLD)
+    row('USB', v['usb'], v['usb_note'])
+    row('Processor', r['Processor'][0])
+    row('Services', r['Services'][0], 'Run: pixel services' if r['Services'][1] == s.RED else '', TONE[r['Services'][1]])
+    row('System', r['System'][0])
+    for t in held_off():
+        print('\n  ' + c(t, GOLD))
+    if os.path.exists('/run/docker-stopped') and not active('docker'):
+        print('\n  ' + c('Docker was stopped to protect the battery. Once that is solved: sudo systemctl start docker', GOLD))
+
+
+TOPICS = {'problems': ('Errors and warnings since the last start', ['-b', '-p', 'warning']),
+          'all': ('Everything since the last start', ['-b']),
+          'last': ('The end of the start before this one', ['-b', '-1']),
+          'kernel': ('The kernel', ['-b', '-k']),
+          'screen': ('The screen and the buttons', ['-u', 'status-screen']),
+          'battery': ('Battery, charging and heat', ['-u', 'battery-watch', '-u', 'low-battery', '-u', 'charge-stop', '-u', 'cpu-speed']),
+          'wifi': ('Wi-Fi', ['-u', 'NetworkManager', '-u', 'wpa_supplicant', '-u', 'wifi-start']),
+          'usb': ('The USB cable', ['-u', 'usb-link']),
+          'logins': ('Who logged in', ['-u', 'ssh', '-t', 'sshd-session', '-t', 'sudo']),
+          'updates': ('Automatic updates', ['-u', 'apt-daily', '-u', 'apt-daily-upgrade', '-t', 'unattended-upgrade']),
+          'docker': ('Docker itself (one container: docker logs NAME)', ['-u', 'docker'])}
+
+
+def logs(a):
+    follow, n, rest = False, '40', []
+    a = list(a)
+    while a:
+        x = a.pop(0)
+        if x in ('-f', '--follow'):
+            follow = True
+        elif x == '-n':
+            n = a.pop(0) if a else ''
+            if not n.isdigit():
+                stop('Lines must be a number: pixel logs all -n 100', 2)
+        else:
+            rest.append(x)
+    if rest == ['topics'] or not rest and not sys.stdin.isatty():
+        title('Logs', 'pixel logs TOPIC, with -f to follow')
+        for k, (t, _) in TOPICS.items():
+            row(k, t)
+        return hint('\n  Any service works too: pixel logs ssh')
+    if not rest:
+        got = pick([f'{k:<10} {t}' for k, (t, _) in TOPICS.items()], 'Which log?')
+        if not got:
+            return
+        rest = [got.split()[0]]
+    name = rest[0]
+    if name in TOPICS:
+        head, args = TOPICS[name]
+    elif re.fullmatch(r'[A-Za-z0-9][\w@.\-]*', name) and s.run('systemctl', 'show', '-p', 'LoadState', '--value', name) == 'loaded':
+        head, args = name, ['-u', name]
+    else:
+        stop(f'No log called {s.clean(name)}. See: pixel logs topics', 2)
+    title(head, 'Ctrl+C to leave' if follow else f'last {n} lines')
+    sys.stdout.flush()
+    try:
+        subprocess.run(['journalctl', '--no-pager', '-q', '-o', 'short', '-n', n] + args + ['-f'] * follow)
+    except KeyboardInterrupt:
+        print()
+
+
+def history(a):
+    if a and not a[0].isdigit():
+        stop('Hours must be a number: pixel history 24', 2)
+    hours = min(int(a[0]), 168) if a else 24
+    since, now, got = time.time() - hours * 3600, time.time(), []
+    for l in s.read(HISTORY).splitlines():
+        f = l.split(',')
+        if len(f) == 8 and f[0].isdigit() and int(f[0]) >= since:
+            got.append([int(x) if re.fullmatch(r'-?\d+', x) else None for x in f])
+    if len(got) < 2:
+        stop('Nothing recorded yet. It is written once a minute.')
+    start = max(since, got[0][0])
+    title('History', f'{clock(start, True)} to now, {len(got)} readings')
+    width = max(20, min(60, shutil.get_terminal_size().columns - 44))
+
+    def line(name, i, unit, scale=1, tone=JAY, alarm=None):
+        v = [(g[0], g[i] / scale) for g in got if g[i] is not None]
+        if not v:
+            return row(name, 'no readings')
+        lo, hi = min(x for _, x in v), max(x for _, x in v)
+        cells = [[] for _ in range(width)]
+        for t, x in v:
+            cells[min(width - 1, max(0, int((t - start) / max(1, now - start) * width)))].append(x)
+        draw = ''.join(' ' if not k else '▁▂▃▄▅▆▇█'[int((max(k) - lo) / (hi - lo) * 7) if hi - lo > 1e-9 else 0] for k in cells)
+        row(name, c(draw, CORAL if alarm is not None and hi >= alarm else tone), f'{lo:.0f} to {hi:.0f} {unit}')
+    line('Chip', 1, '°C', tone=GOLD, alarm=90)
+    line('Battery heat', 2, '°C', 10, GOLD, 45)
+    line('Battery', 3, '%')
+    line('Wi-Fi signal', 5, 'dBm', tone=SKY)
+    lost = sum(1 for g in got if g[4])
+    starts = sum(1 for p, q in zip(got, got[1:]) if q[6] is not None and p[6] is not None and q[6] < p[6])
+    print()
+    row('Wi-Fi drops', f'{lost} of {len(got)} minutes lost something' if lost else 'None', tone=GOLD if lost > len(got) / 50 else PALE)
+    row('Restarts', starts or 'None')
+    row('Failures', 'Some services had failed' if any(g[7] for g in got) else 'None', tone=CORAL if any(g[7] for g in got) else PALE)
+
+
+def test(a):
+    if a and a != ['full']:
+        stop('Use: pixel test, or pixel test full', 2)
+    failed = []
+
+    def check(name, fine, note=''):
+        try:
+            fine = fine() if callable(fine) else fine
+        except Exception as e:
+            fine, note = False, str(e)
+        if fine:
+            good(name)
+        else:
+            failed.append(name)
+            bad(name, note)
+        sys.stdout.flush()
+    sh = lambda *x, t=20: subprocess.run(x, capture_output=True, text=True, timeout=t)
+    ps = s.SYS + '/class/power_supply/'
+    title('System')
+    n = s.failed()
+    check('All services are working', n == 0, 'Run: pixel services')
+    for u in ('ssh', 'battery-watch', 'low-battery', 'status-screen', 'usb-link'):
+        if not active(u):
+            check(f'Service {u}', False, f'Run: pixel logs {u}')
+    d = shutil.disk_usage('/')
+    check(f'Storage has room ({d.free / 1e9:.0f} GB free)', d.free > d.total * .05)
+    check('The main storage can be written', os.statvfs('/').f_flag & os.ST_RDONLY == 0, 'It turned read-only after an error. Run: pixel logs kernel')
+    check('Compressed memory is on', '/dev/zram0' in s.read('/proc/swaps'))
+    check('The watchdog is on', s.read('/sys/class/watchdog/watchdog0/state') == 'active')
+    bugs = re.findall(r'(?:panfrost.*(?:fault|timeout)|EXT4-fs error|I/O error|Oops:|BUG:|soft lockup).*', s.run('journalctl', '-b', '-k', '-q', '-o', 'cat', '--no-pager'))
+    check('The kernel reports no faults', not bugs, bugs[0][:70] if bugs else '')
+    title('Battery and heat')
+    w = s.unsafe()
+    check('The battery is safe', not w, w)
+    check('Charging limits are in place', lambda: s.num(ps + 'max77759-charger/constant_charge_voltage_max') <= 4000000 and s.num(ps + 'max77759-charger/constant_charge_current_max') <= 466680)
+    heat = max((s.num(z) or 0 for z in glob.glob('/sys/class/thermal/thermal_zone*/temp')), default=0) / 1000
+    check(f'The chip is not too hot ({heat:.0f} °C)', 5 < heat < 85)
+    check('Processor speed control is on', os.path.exists(CPUS + 'policy0'), 'Run: pixel logs cpu-speed')
+    title('Network')
+    ip = s.addresses().get(s.wifi_name() or '')
+    check('Wi-Fi is connected', bool(ip), 'Run: pixel wifi')
+    if ip:
+        check('Names can be looked up', lambda: sh('getent', 'ahosts', 'deb.debian.org').returncode == 0)
+        check('The internet answers', lambda: sh('curl', '-sS', '-m', '10', '-o', '/dev/null', 'https://deb.debian.org/').returncode == 0)
+    check('The clock is set from the network', s.run('timedatectl', 'show', '-p', 'NTPSynchronized', '--value') == 'yes', 'Run: pixel time')
+    title('Screen and graphics')
+    check('The screen program is running', lambda: 'pixel-screen' in s.read(f"/proc/{s.read(s.PIDFILE)}/comm"))
+    check('The graphics chip draws correctly', lambda: sh('gpu-check').returncode == 0, 'Run: gpu-check')
+    if a:
+        title('Under load', 'about 30 seconds')
+        check('Storage keeps what it is given (200 MB)', disk_test)
+        check('All 8 cores get the right answers', cores_test)
+        heat = max((s.num(z) or 0 for z in glob.glob('/sys/class/thermal/thermal_zone*/temp')), default=0) / 1000
+        check(f'It stayed cool enough ({heat:.0f} °C)', heat < 95)
+    print()
+    if failed:
+        stop(f"{len(failed)} {'check' if len(failed) == 1 else 'checks'} failed.")
+    good('Everything works.' + ('' if a else ' For a longer test: pixel test full'))
+
+
+def disk_test():
+    import hashlib, tempfile
+    block, want, have = os.urandom(1 << 20), hashlib.sha256(), hashlib.sha256()
+    with tempfile.TemporaryFile(dir='/var/tmp') as f:
+        for i in range(200):
+            b = bytes([i]) + block[1:]
+            f.write(b)
+            want.update(b)
+        f.flush()
+        os.fsync(f.fileno())
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)   # read it from the storage, not from memory
+        f.seek(0)
+        while b := f.read(1 << 20):
+            have.update(b)
+    return want.digest() == have.digest()
+
+
+BURN = """
+import hashlib, os, sys, time
+os.sched_setaffinity(0, {int(sys.argv[1])}); first = None; end = time.monotonic() + 15
+while time.monotonic() < end:
+    x = .5
+    for i in range(20000): x = 3.9 * x * (1 - x)
+    a = hashlib.sha256((repr(x) + str(pow(3, 65537, (1 << 1279) - 1))).encode()).hexdigest()
+    first = first or a
+    if a != first: sys.exit(1)
+print(first)
+"""
+
+
+def cores_test():
+    ps = [subprocess.Popen([sys.executable, '-c', BURN, str(i)], stdout=subprocess.PIPE, text=True) for i in sorted(os.sched_getaffinity(0))]
+    out = [p.communicate()[0] for p in ps]
+    return all(p.returncode == 0 for p in ps) and len(set(out)) == 1
+
+
+OURS = (('ssh', 'Logging in'), ('NetworkManager', 'Wi-Fi'), ('status-screen', 'Screen and buttons'), ('battery-watch', 'Battery safety'), ('low-battery', 'Clean shutdown on low battery'),
+        ('usb-link', 'USB cable'), ('gpu-start', 'Graphics chip'), ('cpu-speed', 'Processor speed'), ('health-log', 'History'), ('systemd-timesyncd', 'Network time'), ('unattended-upgrades', 'Security updates'), ('docker', 'Docker'))
+
+
+def services(a):
+    if a and a[0] == 'restart':
+        if len(a) != 2 or not re.fullmatch(r'[A-Za-z0-9][\w@.\-]*', a[1]):
+            stop('Which one? For example: pixel services restart ssh', 2)
+        root()
+        p = subprocess.run(['systemctl', 'restart', a[1]], capture_output=True, text=True)
+        if p.returncode:
+            stop(p.stderr.strip().splitlines()[0] if p.stderr.strip() else 'It did not restart')
+        return good(f'{a[1]} restarted')
+    if a:
+        stop('Use: pixel services, or pixel services restart NAME', 2)
+    title('Services')
+    for u, what in OURS:
+        x = s.run('systemctl', 'is-active', u)
+        if u == 'docker' and x != 'active' and not shutil.which('docker'):
+            row(u, '○ not installed', what, SLATE)
+        elif u == 'systemd-timesyncd' and x != 'active':
+            row(u[:13], '○ off', what, SLATE)
+        else:
+            print(f"  {c('●' if x == 'active' else '✗', JAY if x == 'active' else CORAL)} {c(f'{u:<21}')} {c('' if x == 'active' else x + '  ', CORAL)}{c(what, SLATE)}")
+    broken = [l.split()[0] for l in s.run('systemctl', '--failed', '--no-legend', '--plain').splitlines()]
+    print()
+    if broken:
+        bad('Failed: ' + ', '.join(broken))
+        hint('See why: pixel logs ' + broken[0].removesuffix('.service'))
+    else:
+        good('Nothing has failed')
+
+
+# --- the phone
+def wifi():
+    root()
+    if not s.wifi_name():
+        stop('Wi-Fi is off. To try starting it again: sudo wifi-start retry')
+    hint('Looking for networks...')
+    subprocess.run(['nmcli', 'device', 'wifi', 'rescan'], capture_output=True)
+    subprocess.run(['sleep', '4'])
+    nets = s.networks()
+    if not nets:
+        stop('No networks found. Try again in a moment.')
+    lines = {}
+    for name, (sig, bands, secured, mine) in nets:
+        n = round(sig / 20)
+        lines[f"{'●' * n}{'○' * (5 - n)} {sig:>3}%  {s.clean(name):<34} {'connected' if mine else '' if secured else 'open, no password'}".rstrip()] = (name, mine)
+    if not sys.stdin.isatty():
+        title('Wi-Fi networks')
+        return print('\n'.join('  ' + l for l in lines))
+    got = pick(list(lines), 'Join which network? Esc to leave it')
+    if not got:
+        return
+    name, mine = lines[got]
+    if mine:
+        return good('Already connected')
+    hint('If you are logged in over Wi-Fi, this login will stop. USB keeps working.')
+    # nmcli asks for the password itself, so it never appears in a command line or in history
+    saved = lambda: set(s.run('nmcli', '-g', 'UUID', 'connection', 'show').split())
+    before = saved()
+    signal.signal(signal.SIGHUP, signal.default_int_handler)   # a lost login counts as giving up, like Ctrl+C
+    try:
+        joined = subprocess.run(['nmcli', '--ask', 'device', 'wifi', 'connect', name]).returncode == 0
+    except KeyboardInterrupt:
+        joined = False
+        print()
+    if not joined:    # never keep a network with a wrong password: the phone would go on trying it
+        for u in saved() - before:
+            subprocess.run(['nmcli', 'connection', 'delete', u], capture_output=True)
+        stop('Not connected. Check the password and try again.')
+    ip = s.addresses().get(s.wifi_name())
+    good(f'Connected. From a computer whose key it knows: ssh {s.user()}@{ip}' if ip else 'Connected')
+
+
+def charge(a):
+    if not a:
+        name, detail, *_ = s.battery(s.unsafe())
+        return print(f"  {c(name + '.', bold=True)} {c(detail.rstrip('.') + '.', SLATE)}")
+    root()
+    if a[0] == 'on':
+        if len(a) > 1 and not a[1].isdigit():
+            stop('Minutes must be a number')
+        hint('This is an old battery. Only charge it while someone is beside the phone.')
+        if not yes('Are you beside it?'):
+            stop('Charging not started')
+    sys.stdout.flush()
+    sys.exit(subprocess.run(['battery-charge'] + a[:2]).returncode)
+
+
+def screen(a):
+    root()
+    word = {'on': 'home', '': 'home'}.get(a[0] if a else '', a[0] if a else '')
+    if word not in ('home', 'networks', 'system', 'off'):
+        stop('Choose on, off, networks or system')
+    try:
+        fd = os.open(s.ASK, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        stop('The screen service is not running. Run: pixel logs screen')
+    os.write(fd, (word + '\n').encode())
+
+
+def speed(a):
+    if a and a[0] == 'gpu' and len(a) == 2:
+        can = sorted(int(x) // 1000000 for x in s.read(GPU + 'available_frequencies').split())
+        if not can:
+            stop('The graphics chip is off. Run: pixel logs gpu-start')
+        if not a[1].isdigit() or int(a[1]) not in can:
+            stop('Choose one of: ' + ', '.join(map(str, can)) + ' MHz')
+        root()
+        if int(a[1]) > 302:
+            hint('Above 302 MHz the chip gets hot under steady load: 471 MHz reached 75 °C in half a minute.')
+            if not yes('Use it anyway?'):
+                stop('Nothing changed')
+        write('/etc/pixel6a/gpu-mhz', a[1] + '\n')
+        if subprocess.run(['gpu-start'], stdout=subprocess.DEVNULL).returncode:
+            stop('The graphics chip did not accept it. Run: pixel logs gpu-start')
+        return good(f'Graphics up to {a[1]} MHz, from now on')
+    if a:
+        stop('Use: pixel speed, or pixel speed gpu 302', 2)
+    title('Speed')
+    for p, name in (('policy0', 'Small'), ('policy4', 'Middle'), ('policy6', 'Fast')):
+        now, top = s.num(CPUS + p + '/scaling_cur_freq'), s.num(CPUS + p + '/scaling_max_freq')
+        row(name + ' cores', f'{bar(now / top)} {now / 1e6:.2f} GHz' if now and top else 'speed control is off', f'up to {top / 1e6:.2f}' if top else '')
+    now, top = s.num(GPU + 'cur_freq'), s.num(GPU + 'max_freq')
+    row('Graphics', f'{bar(now / top)} {now // 1000000} MHz' if now and top else 'off', f'up to {top // 1000000}' if top else '')
+
+
+# --- settings
+def all_zones():
+    return s.run('timedatectl', 'list-timezones').split()
+
+
+def server():
+    m = re.search(r'^NTP=(.+)', s.read(SERVER), re.M)
+    return m[1] if m else 'Debian (default)'
+
+
+def times(a):
+    what, rest = (a[0], a[1:]) if a else ('', [])
+    if not what:
+        z = s.run('timedatectl', 'show', '-p', 'Timezone', '--value')
+        synced, on = (s.run('timedatectl', 'show', '-p', p, '--value') == 'yes' for p in ('NTPSynchronized', 'NTP'))
+        title('Time')
+        row('Now', clock(date=True), time.strftime('UTC%z'))
+        row('Zone', z, 'pixel time zone')
+        row('Format', f"{'12' if s.twelve() else '24'} hours", 'pixel time format 12|24')
+        row('Network time', 'on, and set' if on and synced else 'on, waiting for an answer' if on else 'off', 'pixel time sync on|off', PALE if on and synced else GOLD)
+        return row('From', server(), 'pixel time server NAME')
+    if what == 'zone':
+        every = all_zones()
+        if rest:
+            want = '_'.join(rest).lower()
+            hits = [z for z in every if z.lower() == want] or [z for z in every if z.lower().split('/')[-1] == want] or [z for z in every if want in z.lower()]
+        else:
+            hits = every
+        if not hits:
+            stop('No such time zone. Try a big city nearby, or run pixel time zone and search')
+        z = hits[0] if len(hits) == 1 else pick(hits, 'Which time zone?', True)
+        if not z:
+            stop('Nothing changed' if sys.stdin.isatty() else 'Which one? ' + ', '.join(hits[:8]) + (' ...' if len(hits) > 8 else ''))
+        if os.geteuid():
+            sys.stdout.flush()
+            os.execvp('sudo', ['sudo', os.path.realpath(__file__), 'time', 'zone', z])
+        if subprocess.run(['timedatectl', 'set-timezone', z]).returncode:
+            stop('Not changed')
+        time.tzset()
+        good(f'{z}. It is now {clock(date=True)}')
+        return hint('Programs that are already running may keep the old zone until they restart.')
+    if what == 'format' and rest in (['12'], ['24']):
+        root()
+        write(CLOCK, rest[0] + '\n')
+        return good(f'Times look like {clock()}')
+    if what == 'sync' and rest in (['on'], ['off']):
+        root()
+        if subprocess.run(['timedatectl', 'set-ntp', 'true' if rest == ['on'] else 'false']).returncode:
+            stop('Not changed')
+        return good('The clock is set from the network' if rest == ['on'] else 'The clock runs on its own. Secure websites and updates need the right time')
+    if what == 'server' and rest:
+        if rest != ['default'] and not all(re.fullmatch(r'[A-Za-z0-9]([A-Za-z0-9.:\-]*[A-Za-z0-9])?', x) for x in rest):
+            stop('That is not a server name. For example: pixel time server time.cloudflare.com')
+        root()
+        if rest == ['default']:
+            if os.path.exists(SERVER):
+                os.remove(SERVER)
+        else:
+            write(SERVER, '# pixel time server\n[Time]\nNTP=' + ' '.join(rest) + '\n')
+        if s.run('timedatectl', 'show', '-p', 'NTP', '--value') == 'yes':
+            subprocess.run(['systemctl', 'restart', 'systemd-timesyncd'])
+        return good('Time comes from ' + server())
+    if what == 'set' and rest:
+        t = ' '.join(rest)
+        if not re.fullmatch(r'\d{4}-\d\d-\d\d \d\d:\d\d(:\d\d)?', t):
+            stop('Write it like this: pixel time set "2027-01-31 18:05"')
+        if s.run('timedatectl', 'show', '-p', 'NTP', '--value') == 'yes':
+            stop('The network sets the clock. First: pixel time sync off')
+        root()
+        if subprocess.run(['timedatectl', 'set-time', t]).returncode:
+            stop('Not changed')
+        return good('It is now ' + clock(date=True))
+    stop('Use: pixel time zone [CITY], format 12|24, sync on|off, server NAME|default, or set "YYYY-MM-DD HH:MM"', 2)
+
+
+def name(a):
+    if not a:
+        return row('Name', os.uname().nodename, 'pixel name NEW')
+    new = a[0].lower()
+    if len(a) != 1 or not re.fullmatch(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?', new):
+        stop('Use letters, numbers and dashes, for example: pixel name my-phone', 2)
+    root()
+    old = os.uname().nodename
+    hosts = s.read('/etc/hosts')
+    lines = [l for l in hosts.splitlines() if not re.match(r'127\.0\.1\.1\s', l)] + [f'127.0.1.1 {new}']   # the new name works before the old one goes
+    write('/etc/hosts', '\n'.join(lines) + '\n')
+    if subprocess.run(['hostnamectl', 'set-hostname', new]).returncode:
+        write('/etc/hosts', hosts + '\n')
+        stop('Not changed')
+    good(f'{old} is now {new}. New logins show it')
+
+
+def password():
+    if s.user() != 'pixel':
+        stop('There is no user called pixel')
+    sys.exit(subprocess.run(['passwd'] + (['pixel'] if not os.geteuid() else [])).returncode)
+
+
+def fingerprint(line):
+    p = subprocess.run(['ssh-keygen', '-lf', '-'], input=line + '\n', capture_output=True, text=True)
+    f = p.stdout.split()
+    return (f[-1].strip('()'), f[1], s.clean(' '.join(f[2:-1]), 40)) if p.returncode == 0 and len(f) >= 3 else None
+
+
+def keys(a):
+    have = [l for l in s.read(KEYS).splitlines() if l.strip() and not l.startswith('#')]
+    what = a[0] if a else ''
+    if not what:
+        title('Computers that may log in over Wi-Fi', 'pixel keys add, pixel keys remove')
+        for i, l in enumerate(have, 1):
+            k = fingerprint(l) or ('?', 'cannot be read', '')
+            row(f'{i}  {k[0]}', k[2] or 'no name', k[1])
+        return None if have else hint('None. Passwords only work over USB, so add one: pixel keys add')
+    if what == 'add':
+        if len(a) > 1:
+            new = ' '.join(a[1:])
+        elif sys.stdin.isatty():
+            hint('On the other computer, run: cat ~/.ssh/id_ed25519.pub    (none yet? ssh-keygen makes one)')
+            new = ask('Paste the line here')
+        else:
+            new = sys.stdin.readline()
+        new = new.strip()
+        if 'PRIVATE KEY' in new:
+            stop('That is the private half. Never share it: use the file that ends in .pub')
+        k = fingerprint(new) if re.match(r'(ssh|ecdsa|sk-)[\w@.\-]* [A-Za-z0-9+/=]+( |$)', new) else None
+        if not k:
+            stop('That is not a public key. It is one line that starts with ssh-ed25519 or ssh-rsa')
+        if any(l.split()[:2] == new.split()[:2] for l in have):
+            return good('That computer can already log in')
+        change_keys(have + [new])
+        return good(f'{k[2] or k[0]} can log in now')
+    if what == 'remove' and len(a) < 3:
+        if len(a) == 2 and a[1].isdigit() and 1 <= int(a[1]) <= len(have):
+            i = int(a[1]) - 1
+        else:
+            names = [f"{n}  {' '.join(filter(None, (fingerprint(l) or ('unreadable',))[::2]))}" for n, l in enumerate(have, 1)]
+            got = pick(names, 'Remove which one?') if have else None
+            if not got:
+                stop('Nothing removed')
+            i = names.index(got)
+        if len(have) == 1:
+            hint('This is the last one. After that, you can only log in over the USB cable.')
+        if not yes('Remove it?'):
+            stop('Nothing removed')
+        change_keys(have[:i] + have[i + 1:])
+        return good('Removed. Logins that are already open stay open')
+    stop('Use: pixel keys, pixel keys add, or pixel keys remove [NUMBER]', 2)
+
+
+def change_keys(lines):
+    """Written in full beside the old file and then swapped, so a full disk can never lock anyone out."""
+    st = os.stat(KEYS)
+    with open(os.open(KEYS + '.new', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+        f.write(''.join(l + '\n' for l in lines))
+        f.flush()
+        os.fsync(f.fileno())
+    if not os.geteuid():
+        os.chown(KEYS + '.new', st.st_uid, st.st_gid)
+    os.replace(KEYS + '.new', KEYS)
+
+
+def update(a):
+    if a and a != ['now']:
+        stop('Use: pixel update, or pixel update now', 2)
+    if a:
+        root()
+        env = dict(os.environ, NEEDRESTART_MODE='l')
+        sys.exit(subprocess.run(['apt-get', '-q', 'update'], env=env).returncode or subprocess.run(['apt-get', 'upgrade'], env=env).returncode)
+    p = subprocess.run(['apt-get', '-s', '-o', 'Debug::NoLocking=1', 'upgrade'], capture_output=True, text=True)
+    if p.returncode:
+        stop('Could not check: ' + (p.stderr.strip().splitlines() or ['apt-get failed'])[-1])
+    got = [l for l in p.stdout.splitlines() if l.startswith('Inst ')]
+    title('Updates', 'security fixes install themselves every day')
+    stamps = [os.stat(p).st_mtime for p in glob.glob('/var/lib/apt/lists/*InRelease') + glob.glob('/var/lib/apt/periodic/update-success-stamp')]
+    if not stamps:
+        return row('Last looked', 'not yet', 'pixel update now')
+    row('Last looked', clock(max(os.stat('/var/lib/apt/lists').st_mtime, *stamps), True))
+    row('Waiting', f"{len(got)}: " + ', '.join(l.split()[1] for l in got[:6]) + (' ...' if len(got) > 6 else '') if got else 'None', 'pixel update now' if got else '')
+    hint('\n  The kernel is not part of this: it is updated from the computer that built it.')
+
+
+# --- power
+def restart():
+    root()
+    hint('After about 3 restarts in a row the phone stops in its bootloader and waits for a computer. Nothing is lost.')
+    if not yes('Restart now?'):
+        stop('Not restarted')
+    subprocess.run(['systemctl', 'reboot'])
+
+
+def off():
+    root()
+    if s.read(f'{s.SYS}/class/power_supply/max77759-charger/online') == '1':
+        stop('Unplug the cable first: with the phone off, nothing here limits how the battery is charged.')
+    if not yes('Switch off? Only its Power button can start it again.'):
+        stop('Still on')
+    subprocess.run(['systemctl', 'poweroff'])
+
+
+MENU = (('Status', ['status']), ('Live view', ['status', '--watch']), ('Health test', ['test']), ('History', ['history']), ('Logs', ['logs']), ('Services', ['services']),
+        ('Wi-Fi', ['wifi']), ('Charging', None), ('Phone screen', None), ('Speed', ['speed']),
+        ('Time', None), ('Name', None), ('Password', ['password']), ('Login keys', None), ('Updates', None), ('Restart', ['restart']), ('Switch off', ['off']), ('Leave', None))
+MORE = {'Charging': (('Is it charging?', ['charge']), ('Charge for 60 minutes', ['charge', 'on', '60']), ('Stop charging', ['charge', 'off'])),
+        'Phone screen': (('On', ['screen', 'on']), ('Networks page', ['screen', 'networks']), ('System page', ['screen', 'system']), ('Off', ['screen', 'off'])),
+        'Time': (('Show', ['time']), ('Choose the time zone', ['time', 'zone']), ('12 hours', ['time', 'format', '12']), ('24 hours', ['time', 'format', '24']),
+                 ('Set the clock from the network', ['time', 'sync', 'on']), ('Stop setting it from the network', ['time', 'sync', 'off'])),
+        'Login keys': (('Show', ['keys']), ('Add a computer', ['keys', 'add']), ('Remove one', ['keys', 'remove'])),
+        'Updates': (('What is waiting?', ['update']), ('Install them now', ['update', 'now']))}
+
+
+def menu():
+    signal.signal(signal.SIGINT, lambda *_: None)    # Ctrl+C ends what is running, not the menu
+    glance()
+    while True:
+        print()
+        got = pick([t for t, _ in MENU], 'What would you like to do? Esc to leave')
+        if got in (None, 'Leave'):
+            return
+        args = dict(MENU)[got]
+        if got == 'Name':
+            row('Name', os.uname().nodename)
+            new = ask('New name, or Enter to keep it')
+            args = ['name', new] if new else None
+        elif got in MORE:
+            more = pick([t for t, _ in MORE[got]], got + ', Esc to go back')
+            args = dict(MORE[got]).get(more)
+        if args:
+            sys.stdout.flush()
+            subprocess.run([sys.executable, os.path.realpath(__file__)] + args)
+
+
+def main():
+    a = sys.argv[1:]
+    if not a:
+        return menu() if sys.stdin.isatty() and sys.stdout.isatty() else print(__doc__.strip())
+    if a[0] in ('help', '-h', '--help'):
+        return print(__doc__.strip())
+    alone = {'wifi': wifi, 'password': password, 'restart': restart, 'off': off}
+    more = {'status': status, 'logs': logs, 'log': logs, 'history': history, 'test': test, 'services': services, 'screen': screen, 'speed': speed,
+            'time': times, 'name': name, 'keys': keys, 'update': update, 'updates': update}
+    if a[0] in alone and len(a) == 1:
+        alone[a[0]]()
+    elif a[0] in more:
+        more[a[0]](a[1:])
+    elif a[0] == 'charge' and (len(a) == 1 or a[1] in ('on', 'off')):
+        charge(a[1:])
+    else:
+        import difflib
+        near = difflib.get_close_matches(a[0], [*alone, *more, 'charge'], 1)
+        stop(f"There is no command like that. {f'Did you mean: pixel {near[0]}' if near and near[0] != a[0] else 'See: pixel help'}", 2)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except BrokenPipeError:    # for example: pixel logs all | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)

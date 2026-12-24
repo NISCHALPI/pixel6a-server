@@ -1,0 +1,8 @@
+# Draws on the graphics chip from a container and checks every pixel. On the phone: docker compose run --rm draw
+services:
+  draw:
+    build: .
+    devices: ["/dev/dri/renderD128"]
+    volumes: ["/opt/mesa:/opt/mesa:ro"]
+    environment: { LD_LIBRARY_PATH: /opt/mesa/lib }
+    command: /opt/mesa/bin/gpu-smoke /dev/dri/renderD128

@@ -1,8 +1,11 @@
 [Unit]
 Description=Watch battery safety
-
+StartLimitIntervalSec=0
 [Service]
+# the last things to go when memory runs out
+OOMScoreAdjust=-900
 ExecStart=/usr/local/sbin/battery-watch
 Restart=always
+RestartSec=5
 [Install]
 WantedBy=multi-user.target

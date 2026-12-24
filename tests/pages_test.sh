@@ -1,26 +1,23 @@
-F=/tmp/f; mkdir -p $F/bin $F/class/power_supply/max170xx_battery $F/class/power_supply/max77759-charger $F/class/net/wlan0/phy80211 $F/class/net/wlan0/statistics $F/class/net/usb0/statistics
-echo 78 >$F/class/power_supply/max170xx_battery/capacity; echo 312 >$F/class/power_supply/max170xx_battery/temp; echo 734003200 >$F/class/net/wlan0/statistics/rx_bytes; echo 52428800 >$F/class/net/wlan0/statistics/tx_bytes
+# Runs the status service's facts and the pixel command against a made-up phone, then draws them.
+F=/tmp/f; mkdir -p $F/bin $F/class/power_supply/max170xx_battery $F/class/power_supply/max77759-charger $F/class/net/wlan0/phy80211 $F/class/net/wlan0/statistics $F/class/net/usb0
+B=$F/class/power_supply/max170xx_battery C=$F/class/power_supply/max77759-charger
+echo 78 >$B/capacity; echo 312 >$B/temp; echo 3950000 >$B/voltage_now; echo 1 >$C/online; echo Discharging >$C/status; echo 1 >$F/class/net/usb0/carrier; echo 734003200 >$F/class/net/wlan0/statistics/rx_bytes
 mk() { printf '#!/bin/sh\n%s\n' "$2" >$F/bin/$1; chmod +x $F/bin/$1; }
-mk battery-status 'exit 0'; mk systemctl 'echo active'; mk iw 'printf "SSID: Home\033[2JWiFi\n signal: -58 dBm\n"'
-mk ip 'case "$*" in *route*) echo "default via 192.168.1.1 dev wlan0";; *) echo "2: wlan0 inet 192.168.1.50/24 x"; echo "3: usb0 inet 172.16.42.1/24 x";; esac'
-mk docker 'printf "nginx\trunning\tUp 3 days\nuptime-kuma\trunning\tUp 3 days (healthy)\nold-test\texited\tExited (1) 2 hours ago\n"'
-mk nmcli 'printf "*:94:WPA2:5660 MHz:Home\n :33::2462 MHz:Coffee Shop\n"'
-mk journalctl 'printf "example error one\nevil \033[31mred\033[2J text\n"'
-export PATH=$F/bin:$PATH SCREEN_SYS=$F PYTHONDONTWRITEBYTECODE=1; echo 'http://{ip}:3000/' >/tmp/dash; export SCREEN_DASH=/tmp/dash
-for p in 0 1 2 3 4 5; do python3 -I /w/rootfs/overlay/usr/local/sbin/status-screen --once $p >/tmp/p$p || exit 1; done
-grep -lP '\x1b\[2J' /tmp/p? && { echo "FAIL control codes leaked"; exit 1; } || echo "ok   outside text cannot send control codes"
-for p in 1 2 3 4 5; do sed 's/\x1b\[[0-9;]*m//g' /tmp/p$p; done
-python3 -I - <<'P'
-import re
-L=[re.sub(r'\x1b\[[0-9;]*m','',l).rstrip('\n') for l in open('/tmp/p5')]
-w=max(map(len,L)); assert w<=60; px=[]
-for l in L:
-    l=l.ljust(w); t=''.join('1 ' if c in '█▀' else '0 ' for c in l); b=''.join('1 ' if c in '█▄' else '0 ' for c in l)
-    px+= [t,b]
-S=8; H=len(px)*S
-with open('/tmp/q.pgm','wb') as f:
-    f.write(f'P5\n{w*S} {H}\n255\n'.encode())
-    for r in px: f.write(b''.join(bytes([255*int(v)])*S for v in r.split())*S)
-P
-zbarimg -q --raw /tmp/q.pgm; [ "$(zbarimg -q --raw /tmp/q.pgm)" = http://192.168.1.50:3000/ ] && echo "ok   QR code scans to the right address"
-echo 'javascript:alert(1)' >/tmp/dash; python3 -I /w/rootfs/overlay/usr/local/sbin/status-screen --once 5 | grep -q 'Bad address' && echo "ok   bad address refused"
+mk battery-status 'exit 0'; mk battery-charge 'echo "called $*" >>/tmp/charge'; mk loginctl 'echo " 3 0 root - 99 user - no -"'
+mk iw 'printf "SSID: Home\033[2JWiFi\n signal: -58 dBm\n"'
+mk ip 'echo "2: wlan0 inet 192.168.1.50/24 x"; echo "3: usb0 inet 172.16.42.1/24 x"'
+mk nmcli 'printf "*:94:WPA2:5660 MHz:Home\n :33::2462 MHz:Evil\033[2J\\\\:net\n"'
+mk systemctl 'printf "one.service loaded failed\ntwo.service loaded failed\n"'
+export PATH=$F/bin:$PATH SCREEN_SYS=$F SCREEN_ALLOW=/tmp/allow SCREEN_UNTIL=/tmp/until SCREEN_LOW=/tmp/low SCREEN_SHADOW=/tmp/shadow PYTHONDONTWRITEBYTECODE=1; echo N >/tmp/allow
+S="python3 -I /repo/rootfs/overlay/usr/local/sbin/status-screen --once" P="python3 /repo/rootfs/overlay/usr/local/bin/pixel"
+ok() { echo "ok   $1"; }; has() { $S | grep -q -- "$1" || { echo "FAIL missing: $1"; $S; exit 1; }; }
+has 'title=Battery resting'; has 'battery_text=78%'; has '^wifi=ssh root@192.168.1.50'; has '^wifi_note=on Home.*, with your key'; has 'Services	2 failed'; has 'People logged in	1'; ok "facts"
+$S | grep -qP '[\x00-\x08\x0b-\x1f\x7f]' && { echo "FAIL control codes leaked"; exit 1; }; has 'net=33	0	Evil?\[2J:net'; ok "outside names cannot send control codes"
+echo Y >/tmp/allow; echo $(( $(cut -d. -f1 /proc/uptime) + 1500 )) >/tmp/until; echo Charging >$C/status; has 'Charging slowly, 25 minutes left'; has 'charge=Stop charging'
+$P charge | grep -q '25 minutes left' || exit 1; echo N >/tmp/allow; echo Discharging >$C/status; ok "charging shows the time left"
+echo y | $P charge on 30 >/dev/null; echo n | $P charge on >/dev/null 2>&1; $P charge on </dev/null >/dev/null 2>&1; [ "$(cat /tmp/charge)" = "called on 30" ] || { echo FAIL; cat /tmp/charge; exit 1; }; ok "charging needs a yes from someone beside the phone"
+echo 3550 mV >/tmp/low; has 'Battery nearly empty'; rm /tmp/low
+echo 470 >$B/temp; mk battery-status 'echo "UNSAFE - UNPLUG THE PHONE:  battery is hot. "; exit 1'; has alarm=1; has 'detail=The battery is too hot'; has 'battery_text=47'; ok "alarm"
+$P status | grep -q 'Unplug the phone now' && $P status | grep -q 'Linux' || exit 1; $P nonsense >/dev/null && exit 1; ok "pixel command"
+{ $S; echo view=home; } >/tmp/s; /repo/work/screen/pixel-screen-host --picture /tmp/o.ppm /tmp/s 0.5 && [ "$(stat -c %s /tmp/o.ppm)" = 7776017 ] && ok "the drawing program takes them"
+rm -r $B $C $F/class/net; $S >/dev/null && ok "nothing connected at all"

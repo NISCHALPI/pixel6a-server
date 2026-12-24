@@ -1,0 +1,27 @@
+#!/bin/bash
+# Turns on processor speed control: slow when idle, faster when busy, slower again when hot.
+# The top speeds are in the boot image (kernel/cpu-speed.dtso): 1.6 GHz (A55), 2.25 (A76), 2.05 (X1).
+# If the phone freezes within two minutes of this, the next start leaves it off, at the
+# bootloader's fixed speeds: "cpu-speed retry" clears that.
+m=/var/lib/omamobile/cpu-pending d=/sys/bus/platform/devices/cpufreq-dt f=/sys/devices/system/cpu/cpufreq
+[ "$1" = retry ] && { rm -f $m; exec systemctl restart cpu-speed; }
+[ "$(tr '\0' '\n' < /proc/device-tree/compatible | head -1)" = google,gs101-bluejay ] || { echo "not a Pixel 6a"; exit 0; }
+[ ! -e /proc/device-tree/opp-table-2/opp-2802000000 ] || { echo "this boot image has no speed limit built in: leaving speed control off"; exit 0; }
+[ ! -e $d/driver ] || { echo "already on"; exit 0; }
+[ -e $m ] && { echo "the phone stopped soon after the last start; leaving speed control off (run: cpu-speed retry)"; exit 0; }
+[ "$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null)" = active ] || { echo "no watchdog: leaving speed control off"; exit 1; }
+n=0; for z in /sys/class/thermal/thermal_zone*; do case "$(cat "$z/type")" in big-thermal|mid-thermal|little-thermal) [ "$(cat "$z/temp" 2>/dev/null || echo 0)" -gt 5000 ] && n=$((n+1));; esac; done
+[ $n = 3 ] || { echo "cannot read the processor's temperature: leaving speed control off"; exit 1; }
+modprobe clk_acpm || exit 1
+trap 'rm -f $m; exit 0' TERM INT    # a normal restart is not a freeze
+: > $m; sync
+echo > $d/driver_override
+[ -e $d/driver ] || echo cpufreq-dt > /sys/bus/platform/drivers/cpufreq-dt/bind
+sleep 1; c=$(grep -l '^cpufreq-cpu' /sys/class/thermal/cooling_device*/type | wc -l)
+if [ "$c" != 3 ] || [ "$(cat $f/policy6/cpuinfo_max_freq)" -gt 2048000 ]; then
+  for p in $f/policy*; do cat "$p/cpuinfo_min_freq" > "$p/scaling_max_freq"; done
+  echo "heat protection or the speed limit is missing: holding the lowest speeds"; exit 1
+fi
+echo "on, up to $(for p in $f/policy*; do echo $(( $(cat "$p/scaling_max_freq") / 1000 )); done | xargs) MHz"
+sleep 120 & wait $!
+rm -f $m; sync

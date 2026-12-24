@@ -1,0 +1,28 @@
+diff --git a/drivers/gpu/drm/sysfb/simpledrm.c b/drivers/gpu/drm/sysfb/simpledrm.c
+index 4f811b6ce..fe63d9c10 100644
+--- a/drivers/gpu/drm/sysfb/simpledrm.c
++++ b/drivers/gpu/drm/sysfb/simpledrm.c
+@@ -888,11 +888,9 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
+ DEFINE_DRM_GEM_FOPS(simpledrm_fops);
+ 
+ /*
+- * Scanout buffers may be rendered by a GPU that is not cache-coherent, for
+- * example through Mesa's kmsro, which allocates them here as dumb buffers.
+- * The damage blit reads them with the CPU but cannot invalidate the CPU
+- * caches for native buffers, so map them write-combined: otherwise the
+- * blit copies stale cache lines, which show up as short dashes on screen.
++ * Pixel 6a server: pictures are only ever drawn by the CPU, never by a GPU,
++ * so the damage blit can read them through the cache. Write-combined, one
++ * full picture took 24 ms to send, longer than a panel refresh.
+  */
+ static struct drm_gem_object *simpledrm_gem_create_object(struct drm_device *dev,
+ 							   size_t size)
+@@ -902,7 +900,7 @@ static struct drm_gem_object *simpledrm_gem_create_object(struct drm_device *dev
+ 	shmem = kzalloc_obj(*shmem);
+ 	if (!shmem)
+ 		return ERR_PTR(-ENOMEM);
+-	shmem->map_wc = true;
++	shmem->map_wc = false;
+ 
+ 	return &shmem->base;
+ }

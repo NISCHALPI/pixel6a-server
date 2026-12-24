@@ -1,6 +1,9 @@
 [Unit]
 Description=Clean shutdown on low battery
+StartLimitIntervalSec=0
 [Service]
+# the last things to go when memory runs out
+OOMScoreAdjust=-900
 ExecStart=/usr/local/sbin/low-battery
 Restart=always
 RestartSec=5

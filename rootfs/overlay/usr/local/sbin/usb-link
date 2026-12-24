@@ -1,0 +1,48 @@
+#!/usr/bin/python3
+"""Pixel 6a: reconnects USB data after the cable was unplugged.
+
+The USB-C chip (MAX77759) opens its data switch on unplug, and nothing in this
+kernel closes it again. With power on the cable and the switch fully open, this
+writes the one value that means "data lines connected", and nothing else.
+"""
+import fcntl, glob, os, sys, time
+
+POWER, SWITCH, OPEN, CLOSED = 0x1e, 0x93, 0x00, 0x09   # POWER bit 2: the cable has power
+
+
+def wants_closing(power, switch, before):
+    """Only a switch seen open twice in a row, with power on the cable."""
+    return bool(power & 4) and switch == OPEN and before == OPEN
+
+
+def main():
+    if open('/proc/device-tree/compatible', 'rb').read().split(b'\0')[0] != b'google,gs101-bluejay':
+        print('not a Pixel 6a')
+        return
+    bus = [d for d in glob.glob('/sys/bus/i2c/devices/i2c-*') if '/10d50000.i2c/' in os.path.realpath(d) + '/']
+    if len(bus) != 1:
+        sys.exit('USB-C chip not found')
+    f = os.open('/dev/i2c-' + bus[0].rsplit('-', 1)[1], os.O_RDWR)
+    fcntl.ioctl(f, 0x0706, 0x25)   # I2C_SLAVE_FORCE
+
+    def get(r):
+        os.write(f, bytes([r]))
+        return os.read(f, 1)[0]
+
+    before = None
+    while True:
+        try:
+            power, switch = get(POWER), get(SWITCH)
+            if wants_closing(power, switch, before):
+                os.write(f, bytes([SWITCH, CLOSED]))
+                print('cable is back: USB data reconnected', flush=True)
+                switch = None
+            before = switch
+        except OSError as e:
+            print(e, flush=True)
+            time.sleep(30)
+        time.sleep(2)
+
+
+if __name__ == '__main__':
+    main()

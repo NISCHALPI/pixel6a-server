@@ -1,0 +1,35 @@
+diff --git a/drivers/usb/gadget/function/f_ncm.c b/drivers/usb/gadget/function/f_ncm.c
+index f683b3dc1..5dc0da25d 100644
+--- a/drivers/usb/gadget/function/f_ncm.c
++++ b/drivers/usb/gadget/function/f_ncm.c
+@@ -857,6 +857,22 @@ static int ncm_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
+ }
+ 
+ 
++/*
++ * A disconnect can leave a partly filled NTB behind: its flush timer finds no
++ * netdev and gives up. ncm_wrap_ntb() would then add to that NTB without
++ * starting the timer again, so after a reconnect nothing is sent until the NTB
++ * happens to fill up. Called with the port disconnected.
++ */
++static void ncm_drop_stale_ntb(struct f_ncm *ncm)
++{
++	hrtimer_try_to_cancel(&ncm->task_timer);
++	dev_kfree_skb_any(ncm->skb_tx_data);
++	ncm->skb_tx_data = NULL;
++	dev_kfree_skb_any(ncm->skb_tx_ndp);
++	ncm->skb_tx_ndp = NULL;
++	ncm->ndp_dgram_count = 0;
++}
++
+ static int ncm_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
+ {
+ 	struct f_ncm		*ncm = func_to_ncm(f);
+@@ -917,6 +933,7 @@ static int ncm_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
+ 				gadget_is_zlp_supported(cdev->gadget);
+ 			ncm->port.cdc_filter = DEFAULT_FILTER;
+ 			DBG(cdev, "activate ncm\n");
++			ncm_drop_stale_ntb(ncm);
+ 			net = gether_connect(&ncm->port);
+ 			if (IS_ERR(net))
+ 				return PTR_ERR(net);

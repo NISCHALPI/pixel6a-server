@@ -1,9 +1,20 @@
 #!/bin/sh
-# Every 30 s: on anything unsafe, forbid charging, stop the containers and warn.
+# Every 30 s: on anything unsafe, forbid charging, stop the containers, slow the processor and warn.
+# Docker stays off until someone starts it again; the processor speeds up again by itself.
+p=/sys/module/max77759_charger/parameters/allow_charge f=/sys/devices/system/cpu/cpufreq
+limit() { for x in $f/policy*; do [ ! -e "$x/$1" ] || cat "$x/$1" > "$x/scaling_max_freq"; done; }
 while sleep 30; do
+  # a second lock on the charging time, should its timer ever be lost
+  if [ "$(cat $p 2>/dev/null)" = Y ]; then
+    end=$(cat /run/charge-until 2>/dev/null)
+    [ "$(cut -d. -f1 /proc/uptime)" -le $(( ${end:-0} + 30 )) ] || { echo "charging had no time limit left: stopping it"; battery-charge off; }
+  fi
   if ! m=$(battery-status check); then
-    echo 0 > /sys/module/max77759_charger/parameters/allow_charge 2>/dev/null
-    systemctl is-active -q docker && systemctl stop docker.service docker.socket
+    echo 0 > $p 2>/dev/null
+    systemctl is-active -q docker && { : > /run/docker-stopped; systemctl stop docker.service docker.socket; }
+    : > /run/cpu-held; limit cpuinfo_min_freq
     echo "$m"; wall "$m" 2>/dev/null
+  elif [ -e /run/cpu-held ]; then
+    limit cpuinfo_max_freq; rm -f /run/cpu-held
   fi
 done

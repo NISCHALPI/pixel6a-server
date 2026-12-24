@@ -14,6 +14,9 @@ with zipfile.ZipFile(z.open(inner)) as i:
         with i.open(n) as s, open(f'{sys.argv[2]}/{n}', 'wb') as d: shutil.copyfileobj(s, d, 1 << 22)
 P
 docker run --rm --network none -u "$(id -u):$(id -g)" -v "$WORK/firmware:/f" pixel6a-image sh -ec 'cd /f/stock; for n in fw_bcmdhd.bin bcmdhd.cal bcmdhd_clm.blob_ROW; do debugfs -R "dump /firmware/$n $n" ../vendor.img 2>/dev/null; test -s $n; done; ls -l'
-echo "For config.env, from this image:"
-python3 -I "$WORK/aosp/avb/avbtool.py" info_image --image "$WORK/firmware/boot.img" | sed -nE 's/^Rollback Index: +/ROLLBACK_INDEX=/p; s/.*os_version -> .([0-9.]+).*/OS_VERSION=\1/p; s/.*security_patch -> .([0-9-]+).*/SECURITY_PATCH=\1/p'
+say "Settings from this image, into config.env"
+[[ -f $ROOT/config.env ]] || cp "$ROOT/config.example.env" "$ROOT/config.env"
+new=$(python3 -I "$WORK/aosp/avb/avbtool.py" info_image --image "$WORK/firmware/boot.img" | sed -nE 's/^Rollback Index: +/ROLLBACK_INDEX=/p; s/.*os_version -> .([0-9.]+).*/OS_VERSION=\1/p; s/.*security_patch -> .([0-9-]+).*/SECURITY_PATCH=\1/p')
+[[ $(grep -c = <<< "$new") == 3 ]] || die "could not read the Android version from boot.img"
+while IFS='=' read -r k v; do sed -i "/^$k=/d" "$ROOT/config.env"; echo "$k=$v" >> "$ROOT/config.env"; done <<< "$new"; echo "$new"
 rm -f "$WORK/firmware/vendor.img" "$WORK/firmware/boot.img"

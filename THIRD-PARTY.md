@@ -4,10 +4,12 @@
 |---|---|---|
 | `initramfs/init` | [Omamobile](https://github.com/omamobile/omamobile), changed: charging check, Debian names | MIT, below |
 | `rootfs/overlay/etc/modprobe.d/pixel6a.conf`, `systemd/system.conf.d`, `systemd/sleep.conf.d` | Omamobile, some changed | MIT, below |
-| `kernel/*.patch` | Changes the Linux kernel's `max77759_charger.c` | GPL-2.0 |
-| `console.font` | Drawn from [DejaVu Sans Mono](https://dejavu-fonts.github.io/License.html) | Bitstream Vera / DejaVu |
+| `kernel/*.patch` | Changes the Linux kernel's `max77759_charger.c`, `simpledrm.c` and `f_ncm.c` | GPL-2.0 |
+| `kernel/gpu.dtso` | Supplies from Omamobile's `gpu-g1.dtso` | GPL-2.0 |
+| `screen/assets/*.ttf`, `design/fonts/`, inside `design/prototype.html` | [Barlow Semi Condensed](https://github.com/jpt/barlow) | OFL 1.1, `screen/assets/OFL.txt` |
+| `etc/terminfo/x/xterm-ghostty` | [Ghostty](https://github.com/ghostty-org/ghostty) | MIT |
 
-The scripts download the rest at pinned versions: the kernel (GPL-2.0), Omamobile's device files, Android's image tools, Alpine and Debian packages, and Docker.
+The scripts download the rest at pinned versions: the kernel (GPL-2.0), Omamobile's device files, Android's image tools, Alpine and Debian packages, and [Mesa](https://www.mesa3d.org/) with Omamobile's patches (MIT). The screen program is built with the [stb](https://github.com/nothings/stb) headers (public domain or MIT).
 
 **The Wi-Fi firmware belongs to Google and Broadcom.** It isn't in this repo, and neither it nor images containing it (`userdata.img`) may be published.
 

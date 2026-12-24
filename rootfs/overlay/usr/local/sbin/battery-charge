@@ -1,13 +1,22 @@
 #!/bin/sh
-# battery-charge on [minutes] | off - top up the battery, slowly, for a limited time (default 90, at most 180).
+# battery-charge on [minutes] | off
+# Tops up the battery, slowly, for a limited time (default 60, at most 180 minutes).
+# The kernel keeps its own limits whatever happens here: 4.0 V, 467 mA, 0-55 C.
 p=/sys/module/max77759_charger/parameters/allow_charge
+until=/run/charge-until   # uptime, in seconds, at which charging stops
 case "$1" in
-  on) m=${2:-90}; case "$m" in ''|*[!0-9]*) echo "minutes must be a number"; exit 2;; esac; [ "$m" -ge 1 ] && [ "$m" -le 180 ] || { echo "1 to 180 minutes"; exit 2; }
-      battery-status check || exit 1
+  on) m=${2:-60}; case "$m" in ''|*[!0-9]*) echo "Minutes must be a number"; exit 2;; esac
+      [ "$m" -ge 1 ] && [ "$m" -le 180 ] || { echo "Choose 1 to 180 minutes"; exit 2; }
+      [ "$(cat /sys/class/power_supply/max77759-charger/online 2>/dev/null)" = 1 ] || { echo "Plug in the cable first"; exit 1; }
+      battery-status check >/dev/null || { echo "Not safe to charge: see battery-status"; exit 1; }
       systemctl stop charge-stop.timer 2>/dev/null
       # the automatic stop comes first: no timer, no charging
-      systemd-run -q --unit=charge-stop --on-active="${m}m" /bin/sh -c "echo 0 > $p; touch /run/charge-off" || exit 1
-      echo 1 > $p; echo "Charging allowed for $m minutes, up to 4.0 V. Stay near the phone." ;;
-  off) echo 0 > $p; touch /run/charge-off; systemctl stop charge-stop.timer 2>/dev/null; echo "Charging stops within 30 seconds." ;;
+      systemd-run -q --collect --unit=charge-stop --on-active="${m}m" --timer-property=AccuracySec=5s /usr/local/sbin/battery-charge off timer || { echo 0 > $p; touch /run/charge-off; rm -f $until; echo "Could not set the stop timer"; exit 1; }   # it may have been on already
+      echo $(( $(cut -d. -f1 /proc/uptime) + m * 60 )) > $until
+      echo 1 > $p && echo "Charging on for $m minutes" ;;
+  off) echo 0 > $p; touch /run/charge-off; rm -f $until
+       # the timer runs this too, and must not stop itself half-way
+       [ "$2" = timer ] || systemctl stop charge-stop.timer 2>/dev/null
+       echo "Charging off" ;;
   *) echo "usage: battery-charge on [minutes] | off"; exit 2 ;;
 esac

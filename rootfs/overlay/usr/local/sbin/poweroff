@@ -1,0 +1,9 @@
+#!/bin/sh
+# Switching off with the cable in hands charging to the bootloader, without our limits: ask to unplug first.
+# "poweroff --anyway" does it regardless. A restart is not affected.
+if [ "$1" = --anyway ]; then shift
+elif [ "$(cat /sys/class/power_supply/max77759-charger/online 2>/dev/null)" = 1 ]; then
+  echo "Unplug the cable first: with the phone off, nothing here limits how the battery is charged." >&2
+  echo "To switch off regardless: poweroff --anyway" >&2; exit 1
+fi
+exec /usr/sbin/poweroff "$@"

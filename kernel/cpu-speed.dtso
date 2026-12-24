@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+/*
+ * Pixel 6a: the 85 C heat steps, counted from the top speed, for the shorter speed lists
+ * that scripts/build-kernel.sh leaves (A55 to 1598 MHz, A76 to 2253, X1 to 2048).
+ * They land on the same speeds as before: 1098, 1024 and 1582 MHz.
+ * Measured 2026-12-23: one X1 core holds 72 C at 2048 MHz, reaches 85 C at 2507 in
+ * 4 s, and 93 C at 2802. With all eight busy, more speed gives no more work.
+ */
+&{/thermal-zones/little-thermal/cooling-maps/map1} {
+	cooling-device = <&cpu0 4 0xffffffff>, <&cpu1 4 0xffffffff>, <&cpu2 4 0xffffffff>, <&cpu3 4 0xffffffff>;
+};
+
+&{/thermal-zones/big-thermal/cooling-maps/map1} {
+	cooling-device = <&cpu6 3 0xffffffff>, <&cpu7 3 0xffffffff>;
+};

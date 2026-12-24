@@ -1,0 +1,6 @@
+#!/bin/sh
+# Draws on the graphics chip and checks every pixel. Needs the driver in /opt/mesa.
+[ -x /opt/mesa/bin/gpu-smoke ] || { echo "the graphics driver is not installed"; exit 1; }
+[ -c /dev/dri/renderD128 ] || { echo "the GPU is off: systemctl status gpu-start"; exit 1; }
+[ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ] || { echo "no permission: use sudo, or join the render group"; exit 1; }
+LD_LIBRARY_PATH=/opt/mesa/lib exec timeout 20 /opt/mesa/bin/gpu-smoke /dev/dri/renderD128

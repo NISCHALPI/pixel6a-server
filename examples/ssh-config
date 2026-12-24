@@ -1,0 +1,7 @@
+# Add to ~/.ssh/config on your computer, then: ssh kintsu
+Host kintsu
+  HostName 192.168.1.50   # the address on the phone's home screen
+  User pixel
+Host kintsu-usb
+  HostName 172.16.42.1
+  User pixel

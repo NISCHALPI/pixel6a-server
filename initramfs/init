@@ -239,7 +239,7 @@ ufs_ro_start() {
 ufs_ro_pass
 ufs_ro_start
 
-hostname omamobile
+hostname kintsu
 
 say() { echo "omamobile: $*" | tee /dev/kmsg > $SCREEN 2>/dev/null; }
 
@@ -295,6 +295,25 @@ simplefb_trigger
 
 clear > $SCREEN 2>/dev/null
 
+# Pixel 6a: the start-up animation. It runs beside everything else and nothing waits for it.
+# While it runs it covers the text console, so it is stopped before any warning.
+SPLASH=/run/pixel-screen
+splash_start() {
+  [ -x /bin/pixel-screen ] && [ -e /dev/dri/card0 ] && mkfifo -m 600 $SPLASH || return 0
+  pixel-screen $SPLASH --boot --panel-on 2> $SPLASH.log &
+  echo $! > $SPLASH.pid
+}
+# Opened for reading and writing, so this cannot wait for the other end
+splash_step() { [ ! -p $SPLASH ] || echo "step=$*" 1<> $SPLASH; }
+splash_stop() {
+  local pid=""
+  [ ! -s $SPLASH.pid ] || read -r pid < $SPLASH.pid
+  [ -n "$pid" ] || return 0
+  kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null
+  rm -f $SPLASH $SPLASH.pid
+}
+splash_start
+
 # Bring-up probes: watchdog control registers, and the buffer address each
 # display DMA channel (DPP) is scanning out, i.e. where ABL's framebuffer is.
 # The packer installs the marker only when the descriptor sets BRINGUP_PROBE=1.
@@ -335,6 +354,9 @@ usb_product > $g/strings/0x409/product
 echo "omamobile" > $g/strings/0x409/serialnumber
 echo "NCM + ACM" > $g/configs/c.1/strings/0x409/configuration
 mkdir -p $g/functions/ncm.usb0 $g/functions/acm.GS0
+# Pixel 6a: the same addresses at every start, so the computer keeps its settings for this cable
+echo 02:50:36:61:00:01 > $g/functions/ncm.usb0/dev_addr
+echo 02:50:36:61:00:02 > $g/functions/ncm.usb0/host_addr
 ln -s $g/functions/ncm.usb0 $g/configs/c.1/
 ln -s $g/functions/acm.GS0 $g/configs/c.1/
 
@@ -621,7 +643,18 @@ boot_arch() {
   # Stop the initramfs helpers (dropbear, getty, guards); the kernel keeps
   # the USB gadget and the partition read-only flags across the switch
   # systemd takes over the hardware watchdog here if the new root enables it.
-  kill -9 -1 2>/dev/null
+  # The start-up animation goes on into Debian, which takes it over.
+  splash_step .66 Starting Debian
+  local keep="" p
+  [ ! -s $SPLASH.pid ] || read -r keep < $SPLASH.pid
+  if [ -n "$keep" ] && kill -0 "$keep" 2>/dev/null; then
+    for p in /proc/[0-9]*; do
+      p=${p#/proc/}
+      [ "$p" = 1 ] || [ "$p" = "$keep" ] || kill -9 "$p" 2>/dev/null
+    done
+  else
+    kill -9 -1 2>/dev/null
+  fi
   sleep 1
   for m in /dev /proc /sys /run; do
     mkdir -p "/newroot$m" && mount --move "$m" "/newroot$m"
@@ -658,6 +691,7 @@ charge_gate() {
     charge_gate_ok && { say "charge gate: battery charging is off"; return 0; }
     sleep 1
   done
+  splash_stop
   {
     echo; echo "*** UNPLUG THE PHONE NOW ***"
     echo "Battery charging could not be confirmed off."
@@ -671,8 +705,9 @@ if [ -s /etc/omamobile-nfsroot ]; then
   boot_nfs
   say "nfsroot: requested root unavailable (staying in the initramfs)"
 else
-  charge_gate && boot_root
+  charge_gate && { splash_step .5 Opening storage; boot_root; }
 fi
+splash_stop   # still here: Debian did not start, so show the messages
 
 # PID 1 must never exit: if it does the kernel panics and freezes (silently,
 # since ABL sets console=null). So keep a shell on the screen in a loop

@@ -1,0 +1,10 @@
+[Unit]
+Description=A line of history every minute
+After=gpu-start.service
+[Service]
+ExecStart=/usr/local/sbin/health-log
+Restart=always
+RestartSec=30
+Nice=10
+[Install]
+WantedBy=multi-user.target

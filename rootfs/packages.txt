@@ -1,3 +1,3 @@
-# Installed by debootstrap; Docker and a few more come from stage2.sh
+# Installed by debootstrap; a few more come from stage2.sh
 systemd systemd-sysv dbus udev kmod openssh-server network-manager wpasupplicant wireless-regdb iw
 iproute2 iputils-ping iptables nftables ca-certificates curl gnupg sudo systemd-timesyncd nano less procps e2fsprogs

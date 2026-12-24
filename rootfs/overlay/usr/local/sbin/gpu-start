@@ -1,0 +1,31 @@
+#!/bin/sh
+# Turns on the graphics chip (Mali-G78). Its top speed is in /etc/pixel6a/gpu-mhz (151 to 762,
+# 151 without that file); it slows down by itself when idle, or hot.
+# If a start never finishes (the phone froze, and the watchdog restarted it), the next
+# boot leaves the GPU off: "gpu-start retry" clears that.
+m=/var/lib/omamobile/gpu-pending g=/sys/class/devfreq/1c500000.gpu
+[ "$1" = retry ] && rm -f $m
+[ "$(tr '\0' '\n' < /proc/device-tree/compatible | head -1)" = google,gs101-bluejay ] || { echo "not a Pixel 6a"; exit 0; }
+n=$(echo /proc/device-tree/soc*/gpu@1c500000)
+[ "$(tr -d '\0' < "$n/status" 2>/dev/null)" = okay ] || { echo "this boot image has the GPU off"; exit 0; }
+want=$(cat /etc/pixel6a/gpu-mhz 2>/dev/null); case "$want" in ''|*[!0-9]*) want=151;; esac
+hot=; for z in /sys/class/thermal/thermal_zone*; do [ "$(cat "$z/type")" != gpu-thermal ] || hot=$z; done
+if [ -z "$hot" ]; then modprobe gs101_acpm_tmu; sleep 1; for z in /sys/class/thermal/thermal_zone*; do [ "$(cat "$z/type")" != gpu-thermal ] || hot=$z; done; fi
+[ -n "$hot" ] && [ "$(cat "$hot/temp" 2>/dev/null || echo 0)" -gt 5000 ] || { echo "cannot read the GPU's temperature: leaving it off"; exit 1; }
+[ -e $m ] && { echo "the last GPU start did not finish; leaving it off (run: gpu-start retry)"; exit 0; }
+[ -c /dev/dri/renderD128 ] && { [ "$want" -ge 151 ] && echo "${want}000000" > $g/max_freq; echo "already on, up to $(( $(cat $g/max_freq) / 1000000 )) MHz"; exit 0; }
+[ "$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null)" = active ] || { echo "no watchdog: not starting the GPU"; exit 1; }
+# The clock driver would also start processor speed control: hold that back, cpu-speed does it with checks.
+on=; [ ! -e /sys/bus/platform/devices/cpufreq-dt/driver ] || on=1
+: > $m; sync
+# an ordinary failure or restart is not a freeze: only that leaves the marker behind
+trap 'rm -f $m; sync' EXIT; trap 'exit 1' TERM INT
+[ -n "$on" ] || echo pixel6a-gpu-only > /sys/bus/platform/devices/cpufreq-dt/driver_override
+modprobe clk_acpm && modprobe panfrost || exit 1
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -e $g/max_freq ] && break; sleep .1; done; echo 151000000 > $g/max_freq || exit 1
+i=0; until [ -c /dev/dri/renderD128 ]; do i=$((i+1)); [ $i -gt 10 ] && { echo "the GPU did not appear"; exit 1; }; sleep 1; done
+[ "$(basename "$(readlink /sys/bus/platform/devices/1c500000.gpu/driver)")" = panfrost ] && [ "$(cat $g/cur_freq)" = 151000000 ] || { echo "the GPU is not as expected"; exit 1; }
+[ -n "$on" ] || [ ! -e /sys/bus/platform/devices/cpufreq-dt/driver ] || { echo "processor speed control started unexpectedly"; exit 1; }
+[ "$want" -le 151 ] || echo "${want}000000" > $g/max_freq || exit 1
+[ "$want" -le 151 ] || { sleep 2; [ ! -x /opt/mesa/bin/gpu-smoke ] || gpu-check >/dev/null || { echo "a drawing test failed"; echo 151000000 > $g/max_freq; }; }
+rm -f $m; sync; echo "GPU ready, up to $(( $(cat $g/max_freq) / 1000000 )) MHz"

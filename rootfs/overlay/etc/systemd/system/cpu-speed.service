@@ -1,0 +1,9 @@
+[Unit]
+Description=Processor speed control
+# after gpu-start, which loads the clock driver with speed control held back
+After=gpu-start.service
+[Service]
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cpu-speed
+[Install]
+WantedBy=multi-user.target

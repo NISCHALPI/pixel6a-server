@@ -1,0 +1,16 @@
+<!doctype html><meta charset="utf-8"><title>Export the bowl for the phone</title><p id="s">Working</p>
+<script src="logo.js"></script><script>
+// Makes the phone's bowl pictures from logo.js: bowl.png, gold.png (finished repair), shine.png,
+// and when.png, which says at which of the 110 steps each gold pixel appears. See export.py.
+const W=680,H=560,make=()=>{const o=document.createElement('canvas');o.width=W;o.height=H;return o};
+const shot=()=>{const o=make(),c=o.getContext('2d',{willReadFrequently:true});c.translate(340,240);Mark.bowl(c,1,0,true);return o};
+const bits=o=>o.getContext('2d').getImageData(0,0,W,H).data;
+const send=(n,o)=>new Promise(r=>o.toBlob(b=>fetch('/'+n,{method:'POST',body:b}).then(r),'image/png'));
+(async()=>{Mark.prepare(1);
+ const steps=110,gold=Mark.layer(steps),end=bits(gold),when=make(),wc=when.getContext('2d'),im=wc.createImageData(W,H),t=im.data;
+ for(let i=0;i<t.length;i+=4){t[i]=t[i+1]=t[i+2]=0;t[i+3]=255}
+ for(let k=1;k<=steps;k++){const a=bits(Mark.layer(k));for(let i=0;i<t.length;i+=4)if(!t[i]&&end[i+3]&&a[i+3]*2>=end[i+3])t[i]=t[i+1]=t[i+2]=k}
+ wc.putImageData(im,0,0);
+ await send('bowl.png',shot());await send('gold.png',gold);await send('shine.png',Mark.layer('shine'));await send('when.png',when);
+ document.getElementById('s').textContent='Done'})().catch(e=>document.getElementById('s').textContent='Failed: '+e);
+</script>

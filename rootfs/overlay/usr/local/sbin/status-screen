@@ -1,23 +1,33 @@
 #!/usr/bin/python3
-"""Pixel 6a status screen. Power button: wake / sleep. Black after 30 s (OLED off)."""
-import ctypes, fcntl, glob, json, os, random, re, select, shutil, struct, subprocess, sys, time
+"""The phone's screen: buttons, charging and the facts it shows. pixel-screen does the drawing.
+
+Power wakes the screen or turns it off; held for a second it opens the menu. Volume changes page.
+The screen turns itself off after 30 seconds, except while the battery needs attention.
+"""
+import glob, hashlib, os, pwd, re, select, shutil, struct, subprocess, sys, threading, time
 
 SYS = os.environ.get('SCREEN_SYS', '/sys')
-SECONDS_ON, KEY_POWER, KEY_VOLDOWN, KEY_VOLUP, W = 30, 116, 114, 115, 52
-HOLD, CONFIRM = 2.0, 10  # hold Power this long, then Volume Down within this long
+SECONDS_ON, CHECK_EVERY, KEY_POWER, KEY_VOLDOWN, KEY_VOLUP = 30, 10, 116, 114, 115
+HOLD, CONFIRM = 1.0, 10  # hold Power this long for the menu, which closes after this long
+CHARGE_MINUTES = 60
+ALLOW = os.environ.get('SCREEN_ALLOW', '/sys/module/max77759_charger/parameters/allow_charge')
+UNTIL = os.environ.get('SCREEN_UNTIL', '/run/charge-until')
+LOW = os.environ.get('SCREEN_LOW', '/run/low-battery')
+SHADOW = os.environ.get('SCREEN_SHADOW', '/etc/shadow')
+CLOCK = os.environ.get('SCREEN_CLOCK', '/etc/pixel6a/clock')   # 12 or 24
+ASK = '/run/status-screen'   # 'pixel screen' writes here
+PIPE, PIDFILE, DRAW = '/run/pixel-screen', '/run/pixel-screen.pid', '/usr/local/bin/pixel-screen'
+USB_IP = '172.16.42.1'
+PLAIN, SOFT, AMBER, RED, BLUE = range(5)
+PAGES = ['home', 'networks', 'system']
 EV = struct.Struct('llHHi')
-C = dict(x='\033[0m', dim='\033[90m', w='\033[1;97m', g='\033[1;92m', y='\033[1;93m', r='\033[1;91m', c='\033[1;96m')
-DIG = {'0': '███ █ █ █ █ █ ███', '1': ' █  ██   █   █  ███', '2': '███   █ ███ █   ███', '3': '███   █ ███   █ ███',
-       '4': '█ █ █ █ ███   █   █', '5': '███ █   ███   █ ███', '6': '███ █   ███ █ █ ███', '7': '███   █   █   █   █',
-       '8': '███ █ █ ███ █ █ ███', '9': '███ █ █ ███   █ ███', ':': '     █       █     '}
-DIG['0'] = '███ █ █ █ █ █ █ ███'
 
 
 def read(p, d=''):
     try:
         with open(p) as f:
             return f.read().strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return d
 
 
@@ -30,135 +40,25 @@ def num(p):
 
 def run(*a):
     try:
-        return subprocess.run(a, capture_output=True, text=True, timeout=4).stdout.strip()
+        return subprocess.run(a, capture_output=True, text=True, errors='replace', timeout=4).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         return ''
 
 
-def clean(s, n=26):  # network and container names come from outside: no control codes on the console
-    return re.sub(r'[^ -~]', '?', s)[:n]
+def clean(s, n=60):  # names come from outside: nothing that could end a line or a field
+    return ''.join(c if c.isprintable() else '?' for c in str(s))[:n]
 
 
-def bar(pct, col, n=30):
-    k = max(0, min(n, round(pct * n / 100)))
-    return f"{col}{'▄' * k}{C['dim']}{'▄' * (n - k)}{C['x']}"
-
-
-def row(label, value, col='w'):
-    return f"  {C['x']}{label:<11}{C[col]}{value}{C['x']}"
-
-
-def big(text):
-    """The clock: each dot 3 characters wide and 1.5 rows tall, in half blocks."""
-    dots = [' '.join(''.join(ch * 3 for ch in DIG[c].ljust(19)[r * 4:r * 4 + 3]) for c in text) for r in range(5)]
-    half = [d for d in dots for _ in range(3)] + [' ' * len(dots[0])]
-    out = [''.join({'11': '█', '10': '▀', '01': '▄', '00': ' '}[f"{int(a != ' ')}{int(b != ' ')}"] for a, b in zip(half[k], half[k + 1])) for k in range(0, 16, 2)]
-    return [' ' * ((W - len(l)) // 2) + C['w'] + l + C['x'] for l in out]
-
-
-def load_font(tty, path='/usr/local/share/pixel6a/console.font'):
-    """Large console font through the kernel's own font calls; on any failure the old one stays."""
-    try:
-        with open(path, 'rb') as f:
-            h, data = json.loads(f.readline()), f.read()
-        buf = ctypes.create_string_buffer(data, len(data))
-        # struct console_font_op, KD_FONT_OP_SET_TALL: glyphs are packed at their own height
-        fcntl.ioctl(tty, 0x4B72, struct.pack('=IIIIIxxxxQ', 4, 0, h['w'], h['h'], 256, ctypes.addressof(buf)))
-        pairs = b''.join(struct.pack('=HH', c, i) for c, i in h['glyphs'])
-        pb = ctypes.create_string_buffer(pairs, len(pairs))
-        fcntl.ioctl(tty, 0x4B68, struct.pack('=HHH', 0, 0, 0))                                   # PIO_UNIMAPCLR
-        fcntl.ioctl(tty, 0x4B67, struct.pack('=HxxxxxxQ', len(h['glyphs']), ctypes.addressof(pb)))  # PIO_UNIMAP
-    except (OSError, ValueError, KeyError) as e:
-        print('font:', e, flush=True)
-    rows, cols = struct.unpack('HHHH', fcntl.ioctl(tty, 0x5413, b'\0' * 8))[:2]
-    return rows, cols
-
-
-def fit(lines, rows):
-    """Spreads a page over the screen by widening its blank lines."""
-    L = [x for l in lines for x in l.split('\n')]
-    while L and not L[0]:
-        L.pop(0)
-    gaps = [i for i, l in enumerate(L) if not l]
-    room = max(0, rows - len(L))
-    each, more = divmod(room, len(gaps)) if gaps else (0, 0)
-    if each >= 3:
-        each, more = 3, 0
-    out = []
-    for i, l in enumerate(L):
-        out.append(l)
-        if not l:
-            k = gaps.index(i)
-            out += [''] * (each + (k < more))
-    # the page dots stay at the bottom
-    return (out[:-1] + [''] * (rows - len(out)) + out[-1:])[:rows]
-
-
-def head(t):
-    return f"\n  {C['c']}{t}{C['x']} {C['dim']}{'─' * (W - len(t) - 5)}{C['x']}"
+def charging_allowed():
+    return read(ALLOW) == 'Y'
 
 
 def unsafe():
     try:
         p = subprocess.run(['battery-status', 'check'], capture_output=True, text=True, timeout=5)
-        return '' if p.returncode == 0 else p.stdout.strip()
+        return '' if p.returncode == 0 else p.stdout.strip() or 'battery check failed'
     except (OSError, subprocess.TimeoutExpired):
         return 'battery check failed'
-
-
-def frame(warn):
-    b, c = f'{SYS}/class/power_supply/max170xx_battery', f'{SYS}/class/power_supply/max77759-charger'
-    L = big(time.strftime('%H:%M')) + ['', time.strftime('%A %d %B').center(W), '']
-    if warn:
-        L += [f"  {C['r']}!! UNPLUG THE PHONE !!{C['x']}", f"  {C['r']}{clean(warn.split(':')[-1].strip()) }{C['x']}"]
-    L.append(head('BATTERY'))
-    cap, t, mv = num(b + '/capacity'), num(b + '/temp'), num(b + '/voltage_now')
-    if cap is not None:
-        L.append(f"  {bar(cap, C['g'] if cap > 30 else C['y'] if cap > 15 else C['r'])} {C['w']}{cap}%{C['x']}")
-    st = read(c + '/status', 'unknown')
-    power = {'Charging': 'Charging', 'Full': 'Full'}.get(st, 'USB power, battery resting' if read(c + '/online') == '1' else 'On battery')
-    L.append(row('Power', power if st != 'unknown' else 'unknown', 'w' if st != 'unknown' else 'r'))
-    L.append(row('Temp', f'{t / 10:.1f} C' if t is not None else 'no reading', 'r' if t is None or t >= 450 else 'y' if t >= 400 else 'g'))
-    if mv:
-        L.append(row('Voltage', f'{mv / 1e6:.2f} V'))
-    L.append(head('NETWORK'))
-    wifi, ips = wifi_name(), addresses()
-    if wifi:
-        link = run('iw', 'dev', wifi, 'link')
-        ssid, sig = re.search(r'SSID: (.*)', link), re.search(r'signal: (-?\d+)', link)
-        if ssid:
-            s = max(0, min(100, 2 * (int(sig[1]) + 100))) if sig else 0
-            L += [row('Wi-Fi', f'{clean(ssid[1])}  {s}%', 'g'), row('Address', ips.get(wifi, 'waiting...'))]
-        else:
-            L.append(row('Wi-Fi', 'not connected', 'y'))
-    else:
-        L.append(row('Wi-Fi', 'off', 'dim'))
-    usb = read(f'{SYS}/class/net/usb0/carrier') == '1'
-    L.append(row('USB', ips.get('usb0', 'no address') if usb else 'not connected', 'g' if usb else 'dim'))
-    L.append(head('SERVICES'))
-    names = [n for n in run('docker', 'ps', '--format', '{{.Names}}').splitlines() if n]
-    L.append(row('Docker', f'{len(names)} running' if run('systemctl', 'is-active', 'docker') == 'active' else 'stopped', 'g' if names else 'w'))
-    L += [f"    {C['g']}■{C['x']} {clean(n)}" for n in names[:6]]
-    if len(names) > 6:
-        L.append(f'    + {len(names) - 6} more')
-    L.append(head('SYSTEM'))
-    m = dict(re.findall(r'(\w+):\s+(\d+)', read('/proc/meminfo')))
-    tot, av = int(m.get('MemTotal', 1)), int(m.get('MemAvailable', 0))
-    d = shutil.disk_usage('/')
-    for n, p, s in (('Memory', 100 * (tot - av) / tot, f'{(tot - av) / 2**20:.1f}/{tot / 2**20:.1f} GB'),
-                    ('Disk', 100 * d.used / d.total, f'{d.used / 2**30:.0f}/{d.total / 2**30:.0f} GB')):
-        L.append(f"  {n:<11}{bar(p, C['c'], 20)} {s}")
-    up = int(float(read('/proc/uptime', '0').split()[0]))
-    L += [row('Load', ' '.join(read('/proc/loadavg').split()[:3])), row('Uptime', f'{up // 86400}d {up % 86400 // 3600}h {up % 3600 // 60}m')]
-    return L
-
-
-def power_key():
-    for p in glob.glob(f'{SYS}/class/input/event*'):
-        w = read(p + '/device/capabilities/key').split()
-        i = len(w) - 1 - KEY_POWER // 64
-        if 0 <= i < len(w) and int(w[i], 16) >> KEY_POWER % 64 & 1:
-            return '/dev/input/' + os.path.basename(p)
 
 
 def addresses():
@@ -172,26 +72,6 @@ def addresses():
 def wifi_name():
     w = [os.path.basename(os.path.dirname(p)) for p in glob.glob(f'{SYS}/class/net/*/phy80211')]
     return w[0] if w else None
-
-
-def page_containers():
-    L = [head('CONTAINERS'), '']
-    rows = [l.split('\t') for l in run('docker', 'ps', '-a', '--format', '{{.Names}}\t{{.State}}\t{{.Status}}').splitlines()]
-    for name, state, status in [r for r in rows if len(r) == 3][:18]:
-        L += [f"  {C['g' if state == 'running' else 'r']}■{C['x']} {C['w']}{clean(name, 40)}{C['x']}", f"    {C['dim']}{clean(status, 44)}{C['x']}"]
-    return L if rows else L + [row('Docker', 'no containers yet', 'dim')]
-
-
-def page_network():
-    L, ips = [head('NETWORK DETAILS')], addresses()
-    for n in sorted(os.path.basename(p) for p in glob.glob(f'{SYS}/class/net/*')):
-        if n == 'lo' or n.startswith(('veth', 'br-', 'docker')):
-            continue
-        st = f'{SYS}/class/net/{n}/statistics/'
-        L += ['', f"  {C['w']}{clean(n)}{C['x']}", row('Address', ips.get(n, 'none')),
-              row('Received', f"{(num(st + 'rx_bytes') or 0) / 2**20:.1f} MB"), row('Sent', f"{(num(st + 'tx_bytes') or 0) / 2**20:.1f} MB")]
-    gw = re.search(r'default via (\S+)', run('ip', '-4', 'route'))
-    return L + ['', row('Router', gw[1] if gw else 'none', 'w' if gw else 'y')]
 
 
 def parse_networks(text):
@@ -211,142 +91,342 @@ def parse_networks(text):
     return sorted(nets.items(), key=lambda kv: (not kv[1][3], -kv[1][0]))
 
 
-scanned = 0
+def networks():
+    return parse_networks(run('nmcli', '-t', '-f', 'IN-USE,SIGNAL,SECURITY,FREQ,SSID', 'device', 'wifi', 'list', '--rescan', 'no'))
 
 
-def page_wifi():
-    global scanned
-    L = [head('WI-FI NETWORKS'), '']
-    if not wifi_name():
-        return L + [row('Wi-Fi', 'off', 'dim')]
-    if time.monotonic() - scanned > 20 or not scanned:  # look again in the background while this page is open
-        scanned = time.monotonic()
+def user():
+    try:
+        return pwd.getpwnam('pixel').pw_name
+    except KeyError:
+        return 'root'
+
+
+def first_login():
+    """True until the starting password has been changed (a password dated 0 must be)."""
+    return any(l.startswith('pixel:') and l.split(':')[2:3] == ['0'] for l in read(SHADOW).splitlines())
+
+
+def size(n):
+    return f'{n / 1e9:.1f} GB' if n >= 1e9 else f'{n / 1e6:.0f} MB'
+
+
+def twelve():
+    return read(CLOCK) == '12'
+
+
+def clock_text(t):
+    return f"{t.tm_hour % 12 or 12}:{t.tm_min:02}{'am' if t.tm_hour < 12 else 'pm'}" if twelve() else f'{t.tm_hour:02}:{t.tm_min:02}'
+
+
+def ago(s):
+    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
+    many = lambda n, w: f'{n} {w}' + ('' if n == 1 else 's')
+    return f"{many(d, 'day')}, {many(h, 'hour')}" if d else f"{many(h, 'hour')}, {many(m, 'minute')}" if h else many(m, 'minute')
+
+
+def minutes_left():
+    return max(0, ((num(UNTIL) or 0) - int(float(read('/proc/uptime', '0').split()[0])) + 59) // 60)
+
+
+WHY = (('hot', 'The battery is too hot.'), ('although', 'It is charging when it should not.'),
+       ('temperature', 'The battery temperature cannot be read.'), ('driver', 'Charging cannot be controlled.'))
+
+
+def battery(warn):
+    """What the home screen says about the battery: title, detail, tone, and whether it is an alarm."""
+    c = f'{SYS}/class/power_supply/max77759-charger'
+    st, plugged, low = read(c + '/status', 'unknown'), read(c + '/online') == '1', read(LOW)
+    if warn:
+        return 'Unplug the phone now', next((t for k, t in WHY if k in warn), 'The battery check failed.'), RED, 1
+    if low:
+        return 'Battery nearly empty', ('Shutting down now' if 'shutting' in low else 'Keep the cable in. Docker is stopped.' if 'stopped' in low
+                                        else 'Plug in the cable' if not plugged else 'Hold Power, then choose Charge'), RED, 0
+    if charging_allowed():
+        left = minutes_left()
+        t = f"{left} minute{'' if left == 1 else 's'} left"
+        if not plugged:
+            return 'Charging is on, but no cable', t, AMBER, 0
+        return ('Charging slowly, ' + t if st == 'Charging' else 'Full enough, not charging'), 'Stay near the phone until it stops', AMBER, 0
+    if plugged:
+        return 'Battery resting', 'Running from USB power', PLAIN, 0
+    return 'Running on battery', 'Plug in the cable to stop using it', PLAIN, 0
+
+
+def failed():
+    return len(run('systemctl', '--failed', '--no-legend', '--plain').splitlines())
+
+
+def snapshot(warn, nets, broken):
+    """Everything the screens show, except the processor, which is sent every second."""
+    b = f'{SYS}/class/power_supply/max170xx_battery'
+    cap, t, mv = num(b + '/capacity'), num(b + '/temp'), num(b + '/voltage_now')
+    title, detail, tone, alarm = battery(warn)
+    hot = t is not None and t >= 450
+    m = dict(re.findall(r'(\w+):\s+(\d+)', read('/proc/meminfo')))
+    total, free = int(m.get('MemTotal', 1)) * 1024, int(m.get('MemAvailable', 0)) * 1024
+    d, w, ips = shutil.disk_usage('/'), wifi_name(), addresses()
+    ip = ips.get(w) if w else None
+    link = re.search(r'SSID: (.*)', run('iw', 'dev', w, 'link')) if w else None
+    degrees = f'{t / 10:.1f} °C' if t is not None else 'no reading'
+    out = dict(battery=(cap or 0) / 100, battery_text=f'{t / 10:.0f} °C' if hot else f'{cap}%' if cap is not None else '?',
+               battery_tone=RED if hot or read(LOW) else PLAIN, charging=int(charging_allowed() and title.startswith('Charging slowly')),
+               memory=(total - free) / total, disk=d.used / d.total, title=title, detail=detail, tone=tone, alarm=alarm,
+               usb=f'ssh {user()}@{USB_IP}', usb_note='over the USB cable' if read(f'{SYS}/class/net/usb0/carrier') == '1' else 'once a USB cable is plugged in',
+               wifi=f'ssh {user()}@{ip}' if ip else 'No Wi-Fi yet', wifi_ok=int(bool(ip)), online=int(bool(ip)),
+               wifi_note='on ' + clean(link[1], 28) + ', with your key' if ip and link else 'over Wi-Fi' if ip else 'Log in over USB, then run: pixel wifi',
+               charge='Stop charging' if charging_allowed() else 'Charge',
+               charge_note=f'{minutes_left()} minutes left' if charging_allowed() else f'For {CHARGE_MINUTES} minutes')
+    s = f'{SYS}/class/net/{w}/statistics/'
+    up = int(float(read('/proc/uptime', '0').split()[0]))
+    release = dict(re.findall(r'^(\w+)="?([^"\n]*)', read('/etc/os-release'), re.M))
+    people = len(set(re.findall(r'^\s*\S+\s+\d+\s+(\S+)', run('loginctl', 'list-sessions', '--no-legend'), re.M)))
+    rows = [('Battery', f'{degrees}, {mv / 1e6:.2f} V' if mv else degrees, RED if hot or t is None else PLAIN),
+            ('Processor', f"{os.cpu_count()} cores, load {read('/proc/loadavg', '?').split()[0]}", PLAIN),
+            ('Running for', ago(up), PLAIN), ('People logged in', people or 'Nobody', PLAIN),
+            ('Storage', f'{d.used / 1e9:.0f} of {d.total / 1e9:.0f} GB used', PLAIN),
+            ('Memory', f'{(total - free) / 1e9:.1f} of {total / 1e9:.1f} GB used', PLAIN),
+            ('Wi-Fi since start', f"{size(num(s + 'rx_bytes') or 0)} in, {size(num(s + 'tx_bytes') or 0)} out", PLAIN),
+            ('Services', f'{broken} failed' if broken else 'All working', RED if broken else PLAIN),
+            ('System', f"Debian {release.get('VERSION_ID', '')}, Linux {'.'.join(os.uname().release.split('.')[:2])}", PLAIN)]
+    L = [f'{k}={v}' for k, v in out.items()] + [f'nets={max(0, len(nets) - 6)}']
+    L += [f'net={sig}\t{int(mine)}\t{clean(name)}' for name, (sig, _, _, mine) in nets[:6]]
+    return L + ['rows='] + [f'row={c}\t{a}\t{b}' for a, b, c in rows]
+
+
+class Drawer:
+    """The drawing program: the one already running from start-up if it is the same version, else a new one."""
+
+    def __init__(self):
+        self.child, self.booting = None, False
+        pid = read(PIDFILE)
         try:
-            subprocess.Popen(['nmcli', 'device', 'wifi', 'rescan'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            same = pid.isdigit() and self.sum(f'/proc/{pid}/exe') == self.sum(DRAW)
         except OSError:
+            same = False
+        if same:
+            self.booting = not os.path.exists(PIPE + '.adopted')
+        else:
+            if pid.isdigit() and os.path.exists(f'/proc/{pid}'):
+                print('the start-up image has another version of the screen: run build-boot.sh and flash.sh boot', flush=True)
+            if pid.isdigit() and 'pixel-screen' in read(f'/proc/{pid}/cmdline'):
+                os.kill(int(pid), 15)
+                time.sleep(.3)
+            self.child = subprocess.Popen([DRAW, PIPE])
+            with open(PIDFILE, 'w') as f:
+                f.write(f'{self.child.pid}\n')
+        end = time.monotonic() + 5
+        while True:
+            try:
+                self.fd = os.open(PIPE, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError:
+                if time.monotonic() > end:
+                    sys.exit('the drawing program did not start')
+                time.sleep(.05)
+        open(PIPE + '.adopted', 'w').close()
+        try:    # ahead of ordinary work, so the screen stays smooth on a busy server; it sleeps most of the time
+            os.sched_setscheduler(self.child.pid if self.child else int(pid), os.SCHED_RR, os.sched_param(10))
+        except OSError as e:
+            print('priority:', e, flush=True)
+
+    @staticmethod
+    def sum(p):
+        with open(p, 'rb') as f:
+            return hashlib.sha256(f.read()).digest()
+
+    def send(self, *lines):
+        try:
+            os.write(self.fd, ('\n'.join(lines) + '\n').encode())   # under 4096 bytes, so never split
+        except BlockingIOError:
             pass
-    nets = parse_networks(run('nmcli', '-t', '-f', 'IN-USE,SIGNAL,SECURITY,FREQ,SSID', 'device', 'wifi', 'list', '--rescan', 'no'))
-    for name, (sig, bands, secured, used) in nets[:18]:
-        col = C['g'] if sig >= 60 else C['y'] if sig >= 35 else C['r']
-        L.append(f"  {C['g'] + '■' if used else ' '}{C['x']} {C['w' if used else 'x']}{clean(name, 24):<24}{C['x']} {bar(sig, col, 8)} {sig:>3}%")
-        L.append(f"    {C['dim']}{'/'.join(sorted(bands))} GHz, {'password' if secured else 'OPEN, no password'}{C['x']}")
-    if not nets:
-        L.append(row('Searching', '...', 'dim'))
-    elif len(nets) > 18:
-        L += ['', f"  {C['dim']}+ {len(nets) - 18} weaker{C['x']}"]
-    return L
+        except OSError:
+            print('the drawing program stopped', flush=True)
+            os._exit(1)     # systemd starts both again
 
 
-def page_errors():
-    L = [head('RECENT ERRORS'), '']
-    lines = run('journalctl', '-b', '-p', 'err', '-n', '14', '--no-pager', '-o', 'cat').splitlines()
-    for l in lines[-14:]:
-        L += [f"  {C['y']}-{C['x']} {clean(l, 48)}"]
-    return L if lines else L + [f"  {C['g']}None since startup{C['x']}"]
+class Facts(threading.Thread):
+    """Collects the facts away from the buttons, which must never wait for them."""
 
+    def __init__(self, send):
+        super().__init__(daemon=True)
+        self.send, self.now = send, threading.Event()
+        self.on, self.page, self.warn = True, 'home', ''
 
-def dashboard_url(ip):
-    """The address in /etc/pixel6a/dashboard, with {ip} filled in."""
-    u = read(os.environ.get('SCREEN_DASH', '/etc/pixel6a/dashboard'), 'http://{ip}/').splitlines()[0].replace('{ip}', ip)
-    return u if re.fullmatch(r'https?://[!-~]{1,120}', u) else ''
+    def run(self):
+        self.busy = self.idle = self.failed = 0
+        self.checked = self.sent = self.scanned = self.counted = -999
+        self.nets = []
+        while True:
+            for part in (self.safety, self.processor, self.facts):   # one failing must never stop the others
+                try:
+                    part()
+                except Exception as e:
+                    print(f'{part.__name__}: {e!r}', flush=True)
+            self.now.wait(1)
 
+    def safety(self):
+        t = time.monotonic()
+        if t - self.checked >= CHECK_EVERY:
+            self.checked, self.warn = t, unsafe()
 
-def page_qr():
-    L, w = [head('SCAN TO OPEN'), ''], wifi_name()
-    ip = addresses().get(w) if w else None
-    url = dashboard_url(ip) if ip else ''
-    if not url:
-        return L + [f"  {C['y']}{'Connect Wi-Fi first' if not ip else 'Bad address in /etc/pixel6a/dashboard'}{C['x']}"]
-    qr = run('qrencode', '-t', 'UTF8', '-m', '4', '-l', 'M', '--', url).splitlines()
-    pad = ' ' * max(0, (W - max(map(len, qr), default=0)) // 2)
-    return L + [f"{pad}{C['w']}{q}{C['x']}" for q in qr] + ['', url[:W].center(W)]
+    def processor(self):
+        f = [int(x) for x in read('/proc/stat').split('\n')[0].split()[1:9]]
+        i, b = f[3] + f[4], sum(f) - f[3] - f[4]
+        if b + i > self.busy + self.idle:
+            self.send(f'cpu={(b - self.busy) / (b + i - self.busy - self.idle):.3f}')
+        self.busy, self.idle = b, i
+        # the drawing program comes from early boot, where there are no time zones; tzset sees a new one at once
+        time.tzset()
+        now = time.localtime()
+        self.send('clock=' + clock_text(now), f"date={time.strftime('%A', now)} {now.tm_mday} {time.strftime('%B', now)}")
 
-
-PAGES = [None, page_containers, page_network, page_wifi, page_errors, page_qr]
-
-
-def render(page, warn):
-    low = read('/run/low-battery')
-    top = [f"  {C['r']}!! UNPLUG THE PHONE !!{C['x']}", ''] if warn and page else []
-    top += [f"  {C['r']}BATTERY LOW: {clean(low, 36)}{C['x']}", ''] if low else []
-    dots = ' '.join('■' if i == page else '·' for i in range(len(PAGES)))
-    return top + (PAGES[page]() if page else frame(warn)) + ['', C['dim'] + dots.center(W) + C['x']]
+    def facts(self):
+        t = time.monotonic()
+        if not self.on or not self.now.is_set() and t - self.sent < 3:
+            return
+        self.now.clear()
+        self.sent = t
+        if self.page == 'networks':
+            if t - self.scanned > 20:
+                self.scanned = t
+                try:
+                    subprocess.Popen(['nmcli', 'device', 'wifi', 'rescan'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError:
+                    pass
+            self.nets = networks()
+        if t - self.counted > 60:
+            self.counted, self.failed = t, failed()
+        self.send(*snapshot(self.warn, self.nets, self.failed))
 
 
 class Buttons:
-    """Turns key events into: 'toggle', 'ask' (shutdown?), 'cancel', 'off'."""
+    """Turns key events into: 'down', 'tap', 'next', 'prev', 'menu', and from the menu 'charge', 'off' or 'cancel'."""
 
     def __init__(self):
         self.down = self.asked = None
 
     def key(self, code, value, now):
         if code == KEY_POWER and value == 1:
-            self.down = now
             if self.asked is not None:
                 self.asked = self.down = None
                 return 'cancel'
-            return 'toggle'
-        if code == KEY_POWER and value == 0:
+            self.down = now
+            return 'down'
+        if code == KEY_POWER and value == 0 and self.down is not None:
             self.down = None
-        if code == KEY_VOLDOWN and value == 1 and self.asked is not None:
-            self.asked = None
-            return 'off'
-        if value == 1 and self.asked is None and code in (KEY_VOLDOWN, KEY_VOLUP):
+            return 'tap'
+        if code in (KEY_VOLDOWN, KEY_VOLUP) and value == 1:
+            if self.asked is not None:
+                self.asked = None
+                return 'off' if code == KEY_VOLDOWN else 'charge'
             return 'next' if code == KEY_VOLDOWN else 'prev'
 
     def tick(self, now):
         if self.down is not None and now - self.down >= HOLD:
             self.down, self.asked = None, now
-            return 'ask'
+            return 'menu'
         if self.asked is not None and now - self.asked >= CONFIRM:
             self.asked = None
             return 'cancel'
 
 
-ROWS, COLS = 75, 67
+def power_key():
+    for p in glob.glob(f'{SYS}/class/input/event*'):
+        w = read(p + '/device/capabilities/key').split()
+        i = len(w) - 1 - KEY_POWER // 64
+        if 0 <= i < len(w) and int(w[i], 16) >> KEY_POWER % 64 & 1:
+            return '/dev/input/' + os.path.basename(p)
 
 
-def message(*lines):
-    return '\033[?25l\033[2J\033[H' + '\n' * (ROWS // 3) + '\n\n'.join(' ' * ((COLS - len(l)) // 2) + C[c] + l + C['x'] for c, l in lines)
+NOTES = {'Plug in the cable first': 'Plug in the cable first', 'Not safe to charge: see battery-status': 'Not safe to charge now',
+         'Charging off': 'Charging stopped', f'Charging on for {CHARGE_MINUTES} minutes': f'Charging for {CHARGE_MINUTES} minutes'}
 
 
-def shut_down(show):
-    """Off only once unplugged: with the cable in, the bootloader would
-    take over charging, or start the phone again."""
-    subprocess.run(['systemctl', 'stop', 'docker.service', 'docker.socket'], timeout=60, check=False)
+def switch_charging():
+    """Charging is only ever started here or with battery-charge, and always with a time limit."""
+    try:
+        p = subprocess.run(['battery-charge'] + (['off'] if charging_allowed() else ['on', str(CHARGE_MINUTES)]), capture_output=True, text=True, timeout=20)
+        return NOTES.get((p.stdout.strip().splitlines() or [''])[-1], 'Could not change charging')
+    except (OSError, subprocess.TimeoutExpired):
+        return 'Could not change charging'
+
+
+def power_pressed(fd):
+    """Reads whatever was pressed; True if that includes Power."""
+    try:
+        data = os.read(fd, EV.size * 64)
+    except (OSError, TypeError):
+        return False
+    return any(EV.unpack_from(data, o)[2:] == (1, KEY_POWER, 1) for o in range(0, len(data) - EV.size + 1, EV.size))
+
+
+def shut_down(send, fd):
+    """Off only once unplugged: with the cable in, the bootloader would take over charging, or start the phone again.
+    Power cancels, and so does waiting two minutes."""
+    power_pressed(fd)
     end = time.monotonic() + 120
     while read(f'{SYS}/class/power_supply/max77759-charger/online') == '1':
-        show(message(('y', 'Unplug the cable to shut down')))
-        if time.monotonic() > end:
-            subprocess.run(['systemctl', 'start', 'docker'], check=False)
-            return
-        time.sleep(1)
-    show(message(('w', 'Shutting down...')))
-    subprocess.run(['systemctl', 'poweroff'], check=False)
+        send('note=Unplug to shut down')
+        if power_pressed(fd) or time.monotonic() > end:
+            return 'Not shutting down'
+        time.sleep(.25)
+    send('note=Shutting down')
+    subprocess.run(['systemctl', 'poweroff'], check=False)   # stops every service cleanly by itself
     time.sleep(60)
+    return 'Could not shut down'
 
 
 def main():
-    global ROWS, COLS
     if '--once' in sys.argv:
-        print('\n'.join(fit(render(int(sys.argv[-1]) if sys.argv[-1].isdigit() else 0, unsafe()), 48)))
+        print('\n'.join(snapshot(unsafe(), networks(), failed())))
         return
-    tty = open('/dev/tty1', 'w')
-    ROWS, COLS = load_font(tty)
-    print(f'screen {COLS}x{ROWS}', flush=True)
-    show = lambda s: (tty.write(s), tty.flush())
-    black = '\033[0m\033[?25l\033[2J\033[3J\033[H'
-    fd, off_at, checked, warn, top, last = None, time.monotonic() + SECONDS_ON, -99, '', 3, 0
-    show(black)
-    buttons, page, was_low = Buttons(), 0, False
+    if not os.path.exists('/dev/dri/card0'):
+        print('no display here', flush=True)
+        while True:
+            time.sleep(3600)
+    drawer = Drawer()
+    send, facts = drawer.send, Facts(drawer.send)
+    facts.start()
+    home = lambda: 'first' if first_login() and not facts.warn and not os.path.exists(LOW) else 'home'
+    page, view = 0, home()
+    booting, began, looked = drawer.booting, time.monotonic(), 0
+    send('step=.7 Starting Wi-Fi' if booting else 'view=' + view)
+    off_at, note_until, woke, was_low, was_warn = began + SECONDS_ON + 25 * booting, 0, False, False, False
+    buttons, fd = Buttons(), None
+    if not os.path.exists(ASK):
+        os.mkfifo(ASK, 0o600)
+    ask = os.open(ASK, os.O_RDWR | os.O_NONBLOCK)
+
+    def show(p=None):
+        nonlocal page, off_at, note_until, booting
+        booting = False
+        page = page if p is None else p
+        off_at, note_until = time.monotonic() + SECONDS_ON, 0
+        facts.on, facts.page = True, PAGES[page]
+        facts.now.set()
+        send('view=' + (PAGES[page] if page else home()))
+
+    def note(text):
+        nonlocal off_at, note_until
+        send('note=' + text)
+        note_until = time.monotonic() + 2.5
+        off_at = note_until + SECONDS_ON
+
     while True:
         if fd is None:
             k = power_key()
             fd = os.open(k, os.O_RDONLY | os.O_NONBLOCK) if k else None
         acts = []
-        if fd is None:
-            time.sleep(1)
-        elif select.select([fd], [], [], 0.25)[0]:
+        ready = select.select([ask] + [fd] * (fd is not None), [], [], 0.05 if buttons.down is not None else 0.25)[0]
+        if ask in ready:
+            words = os.read(ask, 256).decode(errors='replace').split()
+            for word in words if buttons.asked is None else []:   # the menu comes first
+                if word == 'off':
+                    booting, off_at = False, 0
+                elif word in PAGES:
+                    show(PAGES.index(word))
+        if fd in ready:
             data = os.read(fd, EV.size * 32)
             for o in range(0, len(data) - EV.size + 1, EV.size):
                 _, _, kind, code, value = EV.unpack_from(data, o)
@@ -354,39 +434,57 @@ def main():
                     acts.append(buttons.key(code, value, time.monotonic()))
         acts.append(buttons.tick(time.monotonic()))
         for act in filter(None, acts):
-            if act == 'ask':
-                show(message(('w', 'Shut down?'), ('g', 'Volume Down = yes'), ('dim', 'Power = no')))
+            print('button:', act, flush=True)    # journalctl -u status-screen
+            if act == 'down':
+                woke = not off_at
+                if woke:
+                    show(0)
+                send('hold=1')
+            elif act == 'tap':
+                send('hold=0')
+                if not woke:
+                    booting, off_at = False, 0
+            elif act == 'menu':
+                booting = False
+                off_at = time.monotonic() + SECONDS_ON
+                facts.on = True
+                send('hold=0', 'view=menu')
+            elif act == 'cancel':
+                show()
+            elif act in ('next', 'prev'):    # with the screen off, they only wake it
+                show((page + (1 if act == 'next' else -1)) % len(PAGES) if off_at else 0)
+            elif act == 'charge':
+                send('note=One moment')
+                text = switch_charging()
+                power_pressed(fd)    # presses made while waiting do not count
+                buttons.down = None
+                show(0)
+                note(text)
             elif act == 'off':
-                shut_down(show)
-            if act in ('next', 'prev') and off_at:  # with the screen off, they only wake it
-                page = (page + (1 if act == 'next' else -1)) % len(PAGES)
-            if act == 'toggle' and off_at:
-                off_at = 0
-                show(black)
-            elif act in ('toggle', 'cancel', 'off', 'next', 'prev'):
-                if not off_at:
-                    page, top = 0, random.randint(3, 4)
-                off_at, last = time.monotonic() + SECONDS_ON, 0
-                show(black)
-        if buttons.asked is not None:
-            continue
+                text = shut_down(send, fd)
+                power_pressed(fd)
+                buttons.down = buttons.asked = None
+                show(0)
+                note(text)
         now = time.monotonic()
-        if now - checked >= 30:
-            checked, warn = now, unsafe()
-        low = os.path.exists('/run/low-battery')
-        if low and not was_low and not off_at:
-            off_at, last = now + SECONDS_ON, 0
-        was_low = low
-        if warn and not off_at:
-            off_at, last = now + SECONDS_ON, 0
-        if off_at and now > off_at and not warn:
+        if booting and now - looked >= 1:    # "Ready" once Wi-Fi is up, or after 20 seconds without it
+            looked, w = now, wifi_name()
+            if w and addresses().get(w) or now - began > 20:
+                booting, off_at = False, now + SECONDS_ON + 3
+                send('step=1 Ready', 'after=' + home())
+        if note_until and now > note_until:
+            show()
+        low = os.path.exists(LOW)
+        warn = bool(facts.warn)
+        if low and not was_low and not off_at or warn and (not was_warn or not off_at):   # an alarm replaces any page
+            buttons.asked = None
+            show(0)
+        was_low, was_warn = low, warn
+        if off_at and now > off_at and not facts.warn and buttons.asked is None:
             off_at = 0
-            show(black)
-        if off_at and now - last >= 3:
-            left = ' ' * ((COLS - W) // 2)
-            page_lines = fit(render(page, warn), ROWS - 6)  # clear of the camera and the round corners
-            show('\033[?25l\033[H' + '\033[K\n' * top + '\n'.join(left + x + '\033[K' for x in page_lines) + '\033[J')
-            last = now
+        if not off_at and facts.on:
+            facts.on = False
+            send('view=off')
 
 
 if __name__ == '__main__':

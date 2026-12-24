@@ -15,7 +15,7 @@ WARN_MV, OFF_MV, NEED = 3600, 3500, 3
 class Guard:
     def __init__(self):
         self.low = 0
-        self.stopped = False
+        self.stopped = self.docker = False
 
     def step(self, mv, plugged):
         """Returns 'ok', 'warn', 'save' (cable in) or 'off'."""
@@ -49,10 +49,15 @@ def main():
         v = read(B + '/voltage_now')
         mv = int(v) // 1000 if v.isdigit() else 0
         act = g.step(mv, read(CH + '/online') == '1')
-        note({'ok': '', 'warn': f'{mv} mV', 'save': 'containers stopped', 'off': 'shutting down'}[act])
+        note({'ok': '', 'warn': f'{mv} mV', 'save': 'docker stopped' if g.docker else 'very low', 'off': 'shutting down'}[act])
+        if act == 'ok':
+            g.stopped = g.docker = False    # recovered: be ready for the next time
         if act in ('save', 'off') and not g.stopped:
             print(f'battery {mv} mV: {act}', flush=True)
-            subprocess.run(['systemctl', 'stop', 'docker.service', 'docker.socket'], check=False)
+            if subprocess.run(['systemctl', 'is-active', '-q', 'docker'], check=False).returncode == 0:
+                g.docker = True
+                open('/run/docker-stopped', 'w').close()
+                subprocess.run(['systemctl', 'stop', 'docker.service', 'docker.socket'], check=False)
             subprocess.run(['sync'], check=False)
             g.stopped = True
         if act == 'off':
