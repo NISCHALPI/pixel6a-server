@@ -1,0 +1,49 @@
+# Pi-hole as its own private Tailscale device. No port is opened on the server's Wi-Fi.
+name: pihole
+services:
+  tailscale:
+    image: tailscale/tailscale:stable
+    hostname: pihole
+    restart: unless-stopped
+    logging: &logging
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    environment:
+      TS_HOSTNAME: pihole
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_AUTH_ONCE: "true"
+      TS_USERSPACE: "false"
+      # Never use the tailnet's DNS here, or Pi-hole would end up asking itself.
+      TS_ACCEPT_DNS: "false"
+      TS_SERVE_CONFIG: /config/serve.json
+      TS_BOOT_TIMEOUT: 30m
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    volumes: ["tailscale:/var/lib/tailscale", "./tailscale:/config:ro"]
+
+  app:
+    image: pihole/pihole:latest
+    restart: unless-stopped
+    logging: *logging
+    network_mode: service:tailscale
+    depends_on:
+      tailscale: { condition: service_started, restart: true }
+    environment:
+      TZ: America/Chicago
+      # Quad9, which also refuses known malware sites.
+      FTLCONF_dns_upstreams: "9.9.9.9;149.112.112.112"
+      # Tailscale addresses don't count as local, so answer everyone who can reach this.
+      # Only the tailnet can: nothing is published on the Wi-Fi.
+      FTLCONF_dns_listeningMode: ALL
+      FTLCONF_webserver_port: "127.0.0.1:8080"
+      # Keep the list of looked-up names for a week instead of three months.
+      FTLCONF_database_maxDBdays: "7"
+      FTLCONF_ntp_ipv4_active: "false"
+      FTLCONF_ntp_ipv6_active: "false"
+      FTLCONF_ntp_sync_active: "false"
+    mem_limit: 384m
+    volumes: ["data:/etc/pihole"]
+
+volumes:
+  tailscale:
+  data:
